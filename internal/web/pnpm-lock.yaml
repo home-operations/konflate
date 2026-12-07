@@ -28,8 +28,8 @@ importers:
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.1(jiti@2.7.0))
       simple-icons:
-        specifier: ^16.39.0
-        version: 16.39.0
+        specifier: ^16.40.0
+        version: 16.40.0
       svelte:
         specifier: ^5.60.2
         version: 5.60.2
@@ -501,8 +501,8 @@ packages:
     resolution: {integrity: sha512-xal3CZX1Xlo/k4ApwCFrHVACi9fBqJ7V+mwhBsuf/1IOKbBy098Fex+Wa/5QMubw09pSZ/u8EY8PWgevJsXp1A==}
     engines: {node: '>=6'}
 
-  simple-icons@16.39.0:
-    resolution: {integrity: sha512-LHSABBcOUtTnBTclT0cNigYQkcYrJQONMD3E3FTIfkg3i2BOH7y8U8dYJapwxODMLgK5QRNlmKGzLZF1gLE6mQ==}
+  simple-icons@16.40.0:
+    resolution: {integrity: sha512-mR75mzXiX1woDbERaCYfDOn9/AuneWb0c4N+fLjqi5foLEz7HT4nYJfXZD1p8qwbFRVYvMAGHkc7ME4TnDCQyA==}
     engines: {node: '>=0.12.18'}
 
   source-map-js@1.2.2:
@@ -917,7 +917,7 @@ snapshots:
     dependencies:
       mri: 1.2.0
 
-  simple-icons@16.39.0: {}
+  simple-icons@16.40.0: {}
 
   source-map-js@1.2.2: {}
 
