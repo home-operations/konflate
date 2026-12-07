@@ -9,7 +9,7 @@ require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/alecthomas/chroma/v2 v2.27.0
 	github.com/caarlos0/env/v11 v11.4.2
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/distribution/reference v0.6.0
 	github.com/go-git/go-git/v5 v5.19.4
 	github.com/golang-jwt/jwt/v5 v5.4.0
