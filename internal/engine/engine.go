@@ -193,6 +193,7 @@ func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr
 	}
 	// err holds RenderTrees' advisory error until diff.Render below reuses it.
 	failures := diffFailures(err, remaining, base, head)
+	markUnfinished(incompleteRenders(err, remaining, base, head), &base, &head)
 
 	// A parent (HelmRelease/Kustomization) whose render failed on a side, and
 	// everything under it, produced nothing on that side, so pairing it against
@@ -289,6 +290,9 @@ type side struct {
 	failed    map[manifest.NamedResource]orchestrator.StatusInfo // Result.Failed: failed and dependency-blocked objects
 	warnings  []manifest.Warning
 	err       error // Rendered.Err: this side's advisory error, nil when clean
+	// unfinished is set when flate could not finish this side's render (see
+	// incompleteRenders and markUnfinished).
+	unfinished bool
 	// producer maps each Runnable document this side emitted to the parent
 	// that emitted it — the producer tree the withholding and removal walks
 	// climb.

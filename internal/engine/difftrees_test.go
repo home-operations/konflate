@@ -41,6 +41,18 @@ func edit(t *testing.T, tree, path, old, replacement string) {
 	}
 }
 
+// write creates tree/path with content.
+func write(t *testing.T, tree, path, content string) {
+	t.Helper()
+	file := filepath.Join(tree, path)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
 // entryParent labels the batch of flate's internal entry Kustomization (the
 // cluster path, root): flate gives it the namespace "\x00", which parentLabel
 // keeps verbatim.
@@ -196,6 +208,36 @@ func TestDiffTrees(t *testing.T) {
 				"dependencies failed: Kustomization.kustomize.toolkit.fluxcd.io/flux-system/apps: dependency not found",
 			}},
 			warnings: []string{"dangling-dependson Kustomization flux-system/apps", "removed-pvc PersistentVolumeClaim default/demo-data"},
+		},
+		{
+			// apps emits HR demo and KS child on base, and nothing on head: flate
+			// omits its empty batch, yet it rendered, so both are removed and
+			// extra's dependsOn on child dangles.
+			name: "empty-producer",
+			prepare: func(t *testing.T, base, head string) {
+				for _, tree := range []string{base, head} {
+					write(t, tree, "apps/child.yaml", "apiVersion: kustomize.toolkit.fluxcd.io/v1\nkind: Kustomization\n"+
+						"metadata:\n  name: child\n  namespace: flux-system\nspec:\n  interval: 10m\n  path: ./child\n  prune: true\n"+
+						"  sourceRef:\n    kind: GitRepository\n    name: flux-system\n")
+					write(t, tree, "child/kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [configmap.yaml]\n")
+					write(t, tree, "child/configmap.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: child\n  namespace: default\ndata:\n  a: \"1\"\n")
+					edit(t, tree, "root/cluster.yaml", "    - name: apps\n", "    - name: child\n      namespace: default\n")
+				}
+				edit(t, base, "apps/kustomization.yaml", "resources: [helmrelease.yaml]", "resources: [helmrelease.yaml, child.yaml]")
+				edit(t, head, "apps/kustomization.yaml", "resources: [helmrelease.yaml]", "resources: []")
+			},
+			changes: []string{
+				"removed ConfigMap default/child < Kustomization default/child",
+				"removed ConfigMap default/demo-output < HelmRelease default/demo",
+				"removed HelmRelease default/demo < Kustomization flux-system/apps",
+				"removed Kustomization default/child < Kustomization flux-system/apps",
+				"removed PersistentVolumeClaim default/demo-data < HelmRelease default/demo",
+			},
+			failures: []failure{{
+				"Kustomization flux-system/extra", api.SideHead,
+				"dependencies failed: Kustomization.kustomize.toolkit.fluxcd.io/default/child: dependency not found",
+			}},
+			warnings: []string{"dangling-dependson Kustomization default/child", "removed-pvc PersistentVolumeClaim default/demo-data"},
 		},
 	}
 	for _, tc := range cases {

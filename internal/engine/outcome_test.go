@@ -494,7 +494,7 @@ func TestUnfinishedRenderWithholdsNothing(t *testing.T) {
 	const stuck = "schedule: Kustomization.kustomize.toolkit.fluxcd.io/media/immich exceeded 32 redispatches; reconcile did not converge"
 	const hint = " (flate could not finish this side's render; the diff can miss changes or show changes that are not real)"
 	immich, newKS, newHR, goneKS, goneHR := ksID("media", "immich"), ksID("media", "new"), hrID("media", "new"), ksID("media", "gone"), hrID("media", "gone")
-	queued := ksID("media", "queued")
+	queued, immichHR := ksID("media", "queued"), hrID("media", "immich")
 	passed := map[manifest.NamedResource]orchestrator.StatusInfo{
 		immich: {Status: orchestrator.StatusReady, Reason: "Succeeded", Outcome: orchestrator.OutcomePassed},
 	}
@@ -536,8 +536,8 @@ func TestUnfinishedRenderWithholdsNothing(t *testing.T) {
 			name:      "an app removed on an unfinished head",
 			adviseErr: headErr, remaining: fmt.Errorf("current snapshot: %w", errors.New(stuck)),
 			base: side{
-				manifests: batches(map[manifest.NamedResource]int{entryID: 2, immich: 6, goneKS: 1, goneHR: 3}),
-				producer:  map[manifest.NamedResource]manifest.NamedResource{immich: entryID, goneKS: entryID, goneHR: goneKS},
+				manifests: batches(map[manifest.NamedResource]int{entryID: 2, immich: 6, goneKS: 1, goneHR: 3, immichHR: 4}),
+				producer:  map[manifest.NamedResource]manifest.NamedResource{immich: entryID, goneKS: entryID, goneHR: goneKS, immichHR: immich},
 			},
 			head: side{
 				manifests: batches(map[manifest.NamedResource]int{entryID: 1}),
@@ -556,6 +556,13 @@ func TestUnfinishedRenderWithholdsNothing(t *testing.T) {
 			if got := diffFailures(tc.adviseErr, tc.remaining, tc.base, tc.head); !slices.Equal(got, want) {
 				t.Errorf("diffFailures = %+v, want %+v", got, want)
 			}
+			// As diffTrees does: on the unfinished side a Passed status without a
+			// batch (immich, still queued) does not prove its HelmRelease removed.
+			base, head := tc.base, tc.head
+			markUnfinished(incompleteRenders(tc.adviseErr, tc.remaining, base, head), &base, &head)
+			if !base.unfinished && !head.unfinished {
+				t.Error("no side marked unfinished")
+			}
 			withheld := withheldParents(tc.base, tc.head)
 			if len(withheld) != 0 {
 				t.Errorf("withheld %v, want nothing", slices.Collect(maps.Keys(withheld)))
@@ -570,7 +577,7 @@ func TestUnfinishedRenderWithholdsNothing(t *testing.T) {
 			for _, p := range tc.wantRemoved {
 				wantRemoved[p] = struct{}{}
 			}
-			if got := removedParents(tc.base, tc.head, withheld); !maps.Equal(got, wantRemoved) {
+			if got := removedParents(base, head, withheld); !maps.Equal(got, wantRemoved) {
 				t.Errorf("removedParents = %v, want %v", slices.Collect(maps.Keys(got)), tc.wantRemoved)
 			}
 		})
@@ -967,6 +974,29 @@ func TestRemovedParents(t *testing.T) {
 			base: base,
 			head: side{objects: []manifest.BaseManifest{ksObject(t, apps), ksObject(t, extra), ksObject(t, dep)}},
 			want: set(),
+		},
+		{
+			// apps rendered on head to nothing: flate omits its empty batch, but
+			// its Passed status shows it rendered without emitting demo.
+			name: "a producer that rendered to nothing on head",
+			base: base,
+			head: headWith(func(h *side) {
+				h.producer[apps] = entryID
+				h.statuses = map[manifest.NamedResource]orchestrator.StatusInfo{apps: {Status: orchestrator.StatusReady, Outcome: orchestrator.OutcomePassed}}
+			}),
+			want: set(demo, dep),
+		},
+		{
+			// On a head flate could not finish, a Kustomization still queued
+			// reports Passed too: without a batch nothing under it is proven gone.
+			name: "a Passed producer without a batch on an unfinished head",
+			base: base,
+			head: headWith(func(h *side) {
+				h.producer[apps] = entryID
+				h.statuses = map[manifest.NamedResource]orchestrator.StatusInfo{apps: {Status: orchestrator.StatusReady, Outcome: orchestrator.OutcomePassed}}
+				h.unfinished = true
+			}),
+			want: set(dep),
 		},
 		{
 			// apps is gone, so demo, which apps emitted on base, is gone too.

@@ -465,11 +465,11 @@ func withheldDetail(w withheldParent, docs, apps int) string {
 // Objects — which list even unchanged Kustomizations, catalog-only — head
 // Failed, head Unavailable, and the parents withheld for something on head),
 // and provably gone. A parent is provably gone when the parent that emitted it
-// on base rendered on head without emitting it, or is itself removed. A
-// parent withheld only for a base failure still counts: the PR can remove an
-// object that fails on base. A parent with no known base
-// producer, such as one declared at the cluster entry with no entry batch,
-// counts only if it is a Kustomization, because the head's Objects list every
+// on base rendered on head without emitting it (see renderedOn), or is itself
+// removed. A parent withheld only for a base failure still counts: the PR can
+// remove an object that fails on base. A parent with no known base producer,
+// such as one declared at the cluster entry with no entry batch, counts only
+// if it is a Kustomization, because the head's Objects list every
 // Kustomization the cluster still references. Anything flate could not render
 // on head is unknown, not removed. flate's internal entry Kustomization and
 // bootstrap source (ReportHidden) are never a removal: nothing can depend on
@@ -503,8 +503,7 @@ func removedParents(
 		}
 		var v bool
 		if producer, ok := base.producer[p]; ok {
-			_, rendered := head.manifests[producer]
-			v = rendered || gone(producer)
+			v = renderedOn(head, producer) || gone(producer)
 		} else {
 			v = p.Group == manifest.FluxKustomizeDomain && p.Kind == manifest.KindKustomization
 		}
@@ -518,6 +517,32 @@ func removedParents(
 		}
 	}
 	return out
+}
+
+// renderedOn reports whether p rendered on s. flate omits an empty batch, so a
+// parent that rendered to nothing has none; on a side that finished, its
+// Passed status shows it rendered. On a side flate could not finish, a
+// Kustomization still queued reports Passed too, so there only a batch counts.
+func renderedOn(s side, p manifest.NamedResource) bool {
+	if _, ok := s.manifests[p]; ok {
+		return true
+	}
+	return !s.unfinished && s.statuses[p].Outcome == orchestrator.OutcomePassed
+}
+
+// markUnfinished flags each side flate could not finish; an error that names
+// no side could be either's, so it flags both.
+func markUnfinished(incomplete []incompleteRender, base, head *side) {
+	for _, r := range incomplete {
+		switch r.where {
+		case api.SideBase:
+			base.unfinished = true
+		case api.SideHead:
+			head.unfinished = true
+		default:
+			base.unfinished, head.unfinished = true, true
+		}
+	}
 }
 
 // fluxObjects keeps the Kustomizations and HelmReleases of a selection's
