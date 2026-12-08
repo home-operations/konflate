@@ -368,6 +368,492 @@ func TestCertToken(t *testing.T) {
 	}
 }
 
+// realSOPSValue is verbatim sops 3.13.3 output (age, throwaway key).
+const realSOPSValue = "ENC[AES256_GCM,data:m0iMHtQ=,iv:YA8WngZLiJjQ34hyLZ8N7BQS9G4ehbavz9B7mOX/qRc=,tag:fZuvjt6bc9kcFa22ixt/Gg==,type:str]"
+
+// sopsValue frames a stand-in SOPS ciphertext the way aes/cipher.go does
+// (base64 data, a 32-byte IV, a 16-byte tag). seed stands in for one
+// encryption's data key and IV, so two seeds model re-encrypting the same
+// plaintext.
+func sopsValue(seed, typ string) string {
+	b64 := func(n int) string {
+		return base64.StdEncoding.EncodeToString([]byte(strings.Repeat(seed, n)[:n]))
+	}
+	return "ENC[AES256_GCM,data:" + b64(6) + ",iv:" + b64(32) + ",tag:" + b64(16) + ",type:" + typ + "]"
+}
+
+func TestRedactCiphertext(t *testing.T) {
+	t.Parallel()
+	v, w := sopsValue("a", "str"), sopsValue("b", "str")
+	cases := []struct {
+		name, in, want string // want == in: nothing to redact
+	}{
+		{"sops output", realSOPSValue, sopsToken},
+		{"type str", v, sopsToken},
+		{"type int", sopsValue("a", "int"), sopsToken},
+		{"type float", sopsValue("a", "float"), sopsToken},
+		{"type bool", sopsValue("a", "bool"), sopsToken},
+		{"type time", sopsValue("a", "time"), sopsToken},
+		{"type comment", sopsValue("a", "comment"), sopsToken},
+		{"embedded", "greeting=" + v + "\n", "greeting=" + sopsToken + "\n"},
+		{"two embedded", "user=" + v + " pass=" + w, "user=" + sopsToken + " pass=" + sopsToken},
+		{"lookalike beside ciphertext", "ENC[AES256_GCM, then " + v, "ENC[AES256_GCM, then " + sopsToken},
+		{"plain string", "just a config value", "just a config value"},
+		{"bare ENC prefix", "ENC[", "ENC["},
+		{"cipher prefix only", "ENC[AES256_GCM,", "ENC[AES256_GCM,"},
+		{"missing tag", "ENC[AES256_GCM,data:YWJj,iv:YWJj,type:str]", "ENC[AES256_GCM,data:YWJj,iv:YWJj,type:str]"},
+		{"unterminated", strings.TrimSuffix(v, "]"), strings.TrimSuffix(v, "]")},
+		{"non-base64 data", strings.Replace(v, "data:", "data:not base64!", 1), strings.Replace(v, "data:", "data:not base64!", 1)},
+		{"uppercase type", strings.Replace(v, "type:str", "type:STR", 1), strings.Replace(v, "type:str", "type:STR", 1)},
+		{"other cipher", strings.Replace(v, "AES256_GCM", "AES128_GCM", 1), strings.Replace(v, "AES256_GCM", "AES128_GCM", 1)},
+		{"already redacted", sopsToken, sopsToken},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := redactCiphertext(tt.in)
+			if got != tt.want || ok != (tt.want != tt.in) {
+				t.Errorf("redactCiphertext(%q) = (%q, %v), want (%q, %v)", tt.in, got, ok, tt.want, tt.want != tt.in)
+			}
+			if again, ok := redactCiphertext(got); again != got || ok {
+				t.Errorf("redactCiphertext is not idempotent: %q then (%q, %v)", got, again, ok)
+			}
+		})
+	}
+}
+
+func TestBinaryDataSummary(t *testing.T) {
+	t.Parallel()
+	hash := func(b string) string { return manifest.SHA256Hex([]byte(b))[:16] }
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	lookalike := "ENC[AES256_GCM,data:...]"
+	cases := []struct {
+		name string
+		in   any
+		want string
+	}{
+		{"sops ciphertext", realSOPSValue, sopsToken},
+		{"re-encrypted ciphertext", sopsValue("b", "str"), sopsToken},
+		{"base64-wrapped ciphertext", b64(realSOPSValue), sopsToken},
+		// The rest of the blob still counts: re-encryption keeps the summary,
+		// a change around the ciphertext changes it.
+		{"base64-wrapped embedded ciphertext", b64("greeting=" + sopsValue("a", "str") + "\n"), "<redacted binary data: 26 bytes sha256:" + hash("greeting="+sopsToken+"\n") + ">"},
+		{"base64-wrapped embedded ciphertext re-encrypted", b64("greeting=" + sopsValue("b", "str") + "\n"), "<redacted binary data: 26 bytes sha256:" + hash("greeting="+sopsToken+"\n") + ">"},
+		{"base64-wrapped embedded ciphertext, text changed", b64("greeting=" + sopsValue("a", "str") + "\nport=9090\n"), "<redacted binary data: 36 bytes sha256:" + hash("greeting="+sopsToken+"\nport=9090\n") + ">"},
+		{"raw embedded ciphertext", "x" + sopsValue("a", "str"), "<redacted binary data: 17 base64 chars sha256:" + hash("x"+sopsToken) + ">"},
+		{"base64-wrapped lookalike", b64(lookalike), "<redacted binary data: 24 bytes sha256:" + hash(lookalike) + ">"},
+		{"payload", b64("hello"), "<redacted binary data: 5 bytes sha256:" + hash("hello") + ">"},
+		{"not base64", "%%%", "<redacted binary data: 3 base64 chars sha256:" + hash("%%%") + ">"},
+		{"not a string", 42, "<redacted binary data>"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := binaryDataSummary(tt.in); got != tt.want {
+				t.Errorf("binaryDataSummary(%v) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalize_SOPS(t *testing.T) {
+	t.Parallel()
+	v := sopsValue("a", "str")
+	sopsMeta := func() map[string]any {
+		return map[string]any{
+			"age":          []any{map[string]any{"recipient": "age1example", "enc": "-----BEGIN AGE ENCRYPTED FILE-----\nYWdl\n-----END AGE ENCRYPTED FILE-----\n"}},
+			"lastmodified": "2026-12-08T08:48:57Z",
+			"mac":          sopsValue("m", "str"),
+			"version":      "3.13.3",
+		}
+	}
+	cases := []struct {
+		name     string
+		in, want map[string]any
+	}{
+		{
+			"ConfigMap data and binaryData",
+			res("ConfigMap", "apps", "cfg", map[string]any{
+				"data": map[string]any{
+					"greeting": v, "port": sopsValue("a", "int"), "enabled": sopsValue("a", "bool"), "LOG_LEVEL": "info",
+				},
+				"binaryData": map[string]any{"blob": v},
+			}),
+			res("ConfigMap", "apps", "cfg", map[string]any{
+				"data": map[string]any{
+					"greeting": sopsToken, "port": sopsToken, "enabled": sopsToken, "LOG_LEVEL": "info",
+				},
+				"binaryData": map[string]any{"blob": sopsToken},
+			}),
+		},
+		{
+			"HelmRelease values and metadata",
+			res("HelmRelease", "apps", "app", map[string]any{
+				"spec": map[string]any{"values": map[string]any{
+					"greeting": v,
+					"replicas": sopsValue("a", "int"),
+					"hosts":    []any{sopsValue("a", "str"), "plain.example"},
+					"limits":   map[string]any{"ratio": sopsValue("a", "float")},
+					"empty":    "",
+				}},
+				"sops": sopsMeta(),
+			}),
+			res("HelmRelease", "apps", "app", map[string]any{
+				"spec": map[string]any{"values": map[string]any{
+					"greeting": sopsToken,
+					"replicas": sopsToken,
+					"hosts":    []any{sopsToken, "plain.example"},
+					"limits":   map[string]any{"ratio": sopsToken},
+					"empty":    "",
+				}},
+			}),
+		},
+		{
+			"chart output embedding ciphertext",
+			res("ConfigMap", "apps", "app-output", map[string]any{
+				"data": map[string]any{"app.conf": "greeting=" + v + "\nport=8080\n"},
+			}),
+			res("ConfigMap", "apps", "app-output", map[string]any{
+				"data": map[string]any{"app.conf": "greeting=" + sopsToken + "\nport=8080\n"},
+			}),
+		},
+		{
+			"Secret values stay redacted",
+			res("Secret", "apps", "creds", map[string]any{
+				"data":       map[string]any{"password": v},
+				"stringData": map[string]any{"token": v},
+			}),
+			res("Secret", "apps", "creds", map[string]any{
+				"data":       map[string]any{"password": "<redacted>"},
+				"stringData": map[string]any{"token": "<redacted>"},
+			}),
+		},
+		{
+			"sops field with an empty mac is kept",
+			res("Widget", "apps", "w", map[string]any{"sops": map[string]any{"provider": "age", "mac": ""}}),
+			res("Widget", "apps", "w", map[string]any{"sops": map[string]any{"provider": "age", "mac": ""}}),
+		},
+		{
+			"non-map sops field is kept",
+			res("Widget", "apps", "w", map[string]any{"sops": "enabled"}),
+			res("Widget", "apps", "w", map[string]any{"sops": "enabled"}),
+		},
+		{
+			"lookalike kept",
+			res("ConfigMap", "apps", "docs", map[string]any{
+				"data": map[string]any{"note": "sops frames a value as ENC[AES256_GCM,data:...]"},
+			}),
+			res("ConfigMap", "apps", "docs", map[string]any{
+				"data": map[string]any{"note": "sops frames a value as ENC[AES256_GCM,data:...]"},
+			}),
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := normalize(tt.in)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("normalize() = %v, want %v", got, tt.want)
+			}
+			again := manifest.DeepCopyMap(got)
+			stripSOPSMetadata(again)
+			redact(again)
+			if !reflect.DeepEqual(again, got) {
+				t.Errorf("scrubbing twice = %v, want %v", again, got)
+			}
+		})
+	}
+}
+
+// Re-encrypting unchanged plaintext gives every value a new data key and IV;
+// that must not surface, while a key added under SOPS still does.
+func TestPairChanges_SOPSReencryption(t *testing.T) {
+	t.Parallel()
+	parent := manifest.NamedResource{Kind: "Kustomization", Namespace: "apps", Name: "app"}
+	side := func(seed string, keys ...string) map[manifest.NamedResource][]map[string]any {
+		data := map[string]any{"LOG_LEVEL": "info"}
+		for _, k := range keys {
+			data[k] = sopsValue(seed+k, "str")
+		}
+		cm := res("ConfigMap", "apps", "cfg", map[string]any{
+			"data":       data,
+			"binaryData": map[string]any{"blob": sopsValue(seed+"blob", "str")},
+		})
+		hr := res("HelmRelease", "apps", "app", map[string]any{
+			"spec": map[string]any{"values": map[string]any{"replicas": sopsValue(seed, "int")}},
+			"sops": map[string]any{"mac": sopsValue(seed+"mac", "str"), "lastmodified": seed},
+		})
+		return map[manifest.NamedResource][]map[string]any{parent: {cm, hr}}
+	}
+
+	if got := pairChanges(side("a", "password"), side("b", "password")); len(got) != 0 {
+		t.Errorf("re-encrypting the same plaintext should not surface, got %+v", got)
+	}
+	got := pairChanges(side("a", "password"), side("b", "password", "api_key"))
+	if len(got) != 1 || got[0].Status != "changed" || got[0].Kind != "ConfigMap" {
+		t.Fatalf("an added encrypted key should surface as one changed ConfigMap, got %+v", got)
+	}
+	if v := got[0].New["data"].(map[string]any)["api_key"]; v != sopsToken {
+		t.Errorf("added key = %v, want %s", v, sopsToken)
+	}
+	if _, ok := got[0].Old["data"].(map[string]any)["api_key"]; ok {
+		t.Error("added key should be absent from the old side")
+	}
+}
+
+// fullyEncrypted is a ConfigMap that SOPS encrypted without an
+// encrypted_regex, identity fields included. idSeed stands in for the
+// encryption of its identity fields, valueSeed for that of its one value.
+func fullyEncrypted(idSeed, valueSeed string) map[string]any {
+	return map[string]any{
+		"apiVersion": sopsValue(idSeed+"v", "str"),
+		"kind":       sopsValue(idSeed+"k", "str"),
+		"metadata":   map[string]any{"name": sopsValue(idSeed+"n", "str"), "namespace": sopsValue(idSeed+"s", "str")},
+		"data":       map[string]any{"key": sopsValue(valueSeed, "str")},
+	}
+}
+
+// Fully encrypted documents pair on their ciphertext, so removing one of two
+// under a parent still shows, under a label that holds no ciphertext.
+func TestPairChanges_EncryptedIdentity(t *testing.T) {
+	t.Parallel()
+	parent := manifest.NamedResource{Kind: "Kustomization", Namespace: "apps", Name: "app"}
+	got := pairChanges(
+		map[manifest.NamedResource][]map[string]any{parent: {fullyEncrypted("a", "a"), fullyEncrypted("b", "b")}},
+		map[manifest.NamedResource][]map[string]any{parent: {fullyEncrypted("a", "a")}},
+	)
+	if len(got) != 1 || got[0].Status != "removed" {
+		t.Fatalf("got %+v, want one removal", got)
+	}
+	if c := got[0]; c.Kind != sopsToken || c.Namespace != sopsToken || c.Name != sopsToken {
+		t.Errorf("removal labelled %q %q/%q, want %s for each encrypted field", c.Kind, c.Namespace, c.Name, sopsToken)
+	}
+}
+
+func TestSOPSChanged(t *testing.T) {
+	t.Parallel()
+	enc := func(seed, key string) string { return sopsValue(seed+key, "str") }
+	cm := func(fields map[string]any) map[string]any { return res("ConfigMap", "apps", "cfg", fields) }
+	// hr is a HelmRelease with encrypted values and the SOPS metadata block,
+	// encrypted under seed for the given age recipients.
+	hr := func(seed string, recipients ...string) map[string]any {
+		age := make([]any, 0, len(recipients))
+		for _, r := range recipients {
+			age = append(age, map[string]any{"recipient": r, "enc": "-----BEGIN AGE ENCRYPTED FILE-----\n" + seed + r + "\n-----END AGE ENCRYPTED FILE-----\n"})
+		}
+		return res("HelmRelease", "apps", "app", map[string]any{
+			"spec": map[string]any{"values": map[string]any{
+				"db":       map[string]any{"password": enc(seed, "password")},
+				"hosts":    []any{enc(seed, "host"), "plain.example"},
+				"note":     "greeting=" + enc(seed, "note"),
+				"replicas": 2,
+			}},
+			"sops": map[string]any{"age": age, "mac": enc(seed, "mac"), "lastmodified": seed},
+		})
+	}
+	many := func(seed string) map[string]any {
+		data := map[string]any{}
+		for i := range 7 {
+			key := fmt.Sprintf("k%d", i+1)
+			data[key] = enc(seed, key)
+		}
+		return cm(map[string]any{"data": data})
+	}
+	caution := func(resource, detail string) api.Warning {
+		return api.Warning{Level: api.LevelCaution, Rule: "sops-changed", Resource: resource, Detail: detail}
+	}
+	const them = "; konflate can't decrypt them, so an edit and a re-encryption look the same"
+	const it = "; konflate can't decrypt it, so an edit and a re-encryption look the same"
+	cases := []struct {
+		name       string
+		base, head []map[string]any
+		want       []api.Warning
+	}{
+		{
+			"sops edit of one value",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key"), "port": enc("a", "port"), "LOG_LEVEL": "info"}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("b", "api_key"), "port": enc("a", "port"), "LOG_LEVEL": "info"}})},
+			[]api.Warning{caution("ConfigMap apps/cfg", "SOPS-encrypted data.api_key changed"+it)},
+		},
+		{
+			"re-encryption of every value",
+			[]map[string]any{cm(map[string]any{
+				"data":       map[string]any{"api_key": enc("a", "api_key"), "port": enc("a", "port"), "LOG_LEVEL": "info"},
+				"binaryData": map[string]any{"blob": enc("a", "blob")},
+			})},
+			[]map[string]any{cm(map[string]any{
+				"data":       map[string]any{"api_key": enc("b", "api_key"), "port": enc("b", "port"), "LOG_LEVEL": "info"},
+				"binaryData": map[string]any{"blob": enc("b", "blob")},
+			})},
+			[]api.Warning{caution("ConfigMap apps/cfg", "SOPS-encrypted binaryData.blob, data.api_key and data.port changed"+them)},
+		},
+		{
+			"re-encrypted nested values, metadata left out",
+			[]map[string]any{hr("a", "age1one")},
+			[]map[string]any{hr("b", "age1one")},
+			[]api.Warning{caution("HelmRelease apps/app", "SOPS-encrypted spec.values.db.password, spec.values.hosts[0] and spec.values.note changed"+them)},
+		},
+		{
+			"one caution per resource, in label order",
+			[]map[string]any{hr("a", "age1one"), cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key")}})},
+			[]map[string]any{hr("b", "age1one"), cm(map[string]any{"data": map[string]any{"api_key": enc("b", "api_key")}})},
+			[]api.Warning{
+				caution("ConfigMap apps/cfg", "SOPS-encrypted data.api_key changed"+it),
+				caution("HelmRelease apps/app", "SOPS-encrypted spec.values.db.password, spec.values.hosts[0] and spec.values.note changed"+them),
+			},
+		},
+		{
+			"more than five values",
+			[]map[string]any{many("a")},
+			[]map[string]any{many("b")},
+			[]api.Warning{caution("ConfigMap apps/cfg", "SOPS-encrypted data.k1, data.k2, data.k3, data.k4, data.k5 and 2 more changed"+them)},
+		},
+		{
+			"encrypted identity",
+			[]map[string]any{fullyEncrypted("a", "a")},
+			[]map[string]any{fullyEncrypted("a", "b")},
+			[]api.Warning{caution("<sops-encrypted> <sops-encrypted>/<sops-encrypted>", "SOPS-encrypted data.key changed"+it)},
+		},
+		{"updatekeys changes only the metadata", []map[string]any{hr("a", "age1one")}, []map[string]any{hr("a", "age1one", "age1two")}, nil},
+		{
+			"Secret values",
+			[]map[string]any{res("Secret", "apps", "creds", map[string]any{"stringData": map[string]any{"token": enc("a", "token")}})},
+			[]map[string]any{res("Secret", "apps", "creds", map[string]any{"stringData": map[string]any{"token": enc("b", "token")}})},
+			nil,
+		},
+		{
+			"plaintext change only",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key"), "LOG_LEVEL": "info"}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key"), "LOG_LEVEL": "debug"}})},
+			nil,
+		},
+		{
+			"added and removed keys",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key")}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"token": enc("b", "token")}})},
+			nil,
+		},
+		{
+			"ciphertext replaced by plaintext",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key")}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": "plain"}})},
+			nil,
+		},
+		{"resource on one side only", []map[string]any{hr("a", "age1one")}, nil, nil},
+		{
+			"exactly five values",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"k1": enc("a", "1"), "k2": enc("a", "2"), "k3": enc("a", "3"), "k4": enc("a", "4"), "k5": enc("a", "5")}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"k1": enc("b", "1"), "k2": enc("b", "2"), "k3": enc("b", "3"), "k4": enc("b", "4"), "k5": enc("b", "5")}})},
+			[]api.Warning{caution("ConfigMap apps/cfg", "SOPS-encrypted data.k1, data.k2, data.k3, data.k4 and data.k5 changed"+them)},
+		},
+		{
+			"a list that grew, re-encrypted",
+			[]map[string]any{cm(map[string]any{"list": []any{enc("a", "0")}})},
+			[]map[string]any{cm(map[string]any{"list": []any{enc("b", "0"), enc("b", "1")}})},
+			[]api.Warning{caution("ConfigMap apps/cfg", "SOPS-encrypted list[0] changed"+it)},
+		},
+		{
+			"a list that shrank, re-encrypted",
+			[]map[string]any{cm(map[string]any{"list": []any{enc("a", "0"), enc("a", "1")}})},
+			[]map[string]any{cm(map[string]any{"list": []any{enc("b", "0")}})},
+			[]api.Warning{caution("ConfigMap apps/cfg", "SOPS-encrypted list[0] changed"+it)},
+		},
+		{
+			"plaintext replaced by ciphertext",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": "plain"}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"api_key": enc("a", "api_key")}})},
+			nil,
+		},
+		{
+			// The diff shows that edit; the ciphertext is unchanged.
+			"text around unchanged ciphertext changed",
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"url": "https://" + enc("a", "host") + ".example/r?x=1"}})},
+			[]map[string]any{cm(map[string]any{"data": map[string]any{"url": "https://" + enc("a", "host") + ".example/r?x=2"}})},
+			nil,
+		},
+		{
+			// A Secret's data is redacted anyway; an encrypted annotation is not.
+			"Secret with an encrypted annotation",
+			[]map[string]any{res("Secret", "apps", "creds", map[string]any{
+				"metadata":   map[string]any{"name": "creds", "namespace": "apps", "annotations": map[string]any{"owner": enc("a", "owner")}},
+				"stringData": map[string]any{"token": enc("a", "token")},
+			})},
+			[]map[string]any{res("Secret", "apps", "creds", map[string]any{
+				"metadata":   map[string]any{"name": "creds", "namespace": "apps", "annotations": map[string]any{"owner": enc("b", "owner")}},
+				"stringData": map[string]any{"token": enc("b", "token")},
+			})},
+			[]api.Warning{caution("Secret apps/creds", "SOPS-encrypted metadata.annotations.owner changed"+it)},
+		},
+	}
+	parent := manifest.NamedResource{Kind: "Kustomization", Namespace: "apps", Name: "app"}
+	copies := func(docs []map[string]any) []map[string]any {
+		out := slices.Clone(docs)
+		for i, d := range out {
+			out[i] = manifest.DeepCopyMap(d)
+		}
+		return out
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base, head := copies(tc.base), copies(tc.head)
+			got := sopsChanged(
+				map[manifest.NamedResource][]map[string]any{parent: base},
+				map[manifest.NamedResource][]map[string]any{parent: head},
+			)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("sopsChanged() = %+v, want %+v", got, tc.want)
+			}
+			if !reflect.DeepEqual(base, tc.base) || !reflect.DeepEqual(head, tc.head) {
+				t.Error("sopsChanged mutated its inputs")
+			}
+		})
+	}
+}
+
+// An image bump alone is routine. An encrypted value changed beside it is
+// not, although the diff shows that value as unchanged.
+func TestSOPSChanged_Routine(t *testing.T) {
+	t.Parallel()
+	parent := manifest.NamedResource{Kind: "Kustomization", Namespace: "apps", Name: "app"}
+	side := func(tag, passwordSeed string) map[manifest.NamedResource][]map[string]any {
+		return map[manifest.NamedResource][]map[string]any{parent: {
+			deploy("apps", "web", "ghcr.io/example/web:"+tag),
+			res("ConfigMap", "apps", "cfg", map[string]any{"data": map[string]any{
+				"password": sopsValue(passwordSeed, "str"),
+				"api_key":  sopsValue("k", "str"),
+			}}),
+		}}
+	}
+	cases := []struct {
+		name         string
+		passwordSeed string
+		wantRoutine  bool
+		wantWarnings int
+	}{
+		{"image bump only", "a", true, 0},
+		{"image bump and an encrypted edit", "b", false, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base, head := side("1.0.0", "a"), side("1.0.1", tc.passwordSeed)
+			changes := pairChanges(base, head)
+			result, err := diff.Render(diff.RenderInput{Changes: changes, Images: imageChanges(changes)})
+			if err != nil {
+				t.Fatalf("diff.Render: %v", err)
+			}
+			if !result.Routine || len(changes) != 1 {
+				t.Fatalf("the diff alone should be one routine image bump, got routine %v over %+v", result.Routine, changes)
+			}
+			appendEngineWarnings(&result, sopsChanged(base, head))
+			if result.Routine != tc.wantRoutine || len(result.Warnings) != tc.wantWarnings {
+				t.Errorf("result = routine %v with warnings %+v, want routine %v with %d", result.Routine, result.Warnings, tc.wantRoutine, tc.wantWarnings)
+			}
+		})
+	}
+}
+
 func TestPairChanges_SuppressesRenderNoise(t *testing.T) {
 	t.Parallel()
 	parent := manifest.NamedResource{Kind: "HelmRelease", Namespace: "x", Name: "x"}

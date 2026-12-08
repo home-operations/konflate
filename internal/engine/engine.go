@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -215,7 +216,8 @@ func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr
 	// rendered on one side only as an unchanged prerequisite pairs as nothing
 	// too — see unchangedParents.
 	withheld, unchanged := withheldParents(base, head), unchangedParents(base, head)
-	changes := pairChanges(dropParents(base.manifests, withheld, unchanged), dropParents(head.manifests, withheld, unchanged))
+	shownBase, shownHead := dropParents(base.manifests, withheld, unchanged), dropParents(head.manifests, withheld, unchanged)
+	changes := pairChanges(shownBase, shownHead)
 	result, err := diff.Render(diff.RenderInput{
 		PRNumber:     pr.Number,
 		HeadSHA:      pr.HeadSHA,
@@ -234,13 +236,16 @@ func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr
 
 	// The engine-derived cautions come from the flate run itself, which only
 	// the engine holds: suspended or skipped parents whose output is withheld,
-	// a parent this PR removes that surviving resources still dependOn, and
+	// a parent this PR removes that surviving resources still dependOn,
 	// HelmReleases whose values the bumped chart no longer defines (flate's
-	// WarnStaleValues), newly stranded by this PR — see each helper.
+	// WarnStaleValues), newly stranded by this PR, and SOPS-encrypted values
+	// whose ciphertext changed, which the diff shows only as sopsToken — see
+	// each helper.
 	appendEngineWarnings(&result,
 		withheldWarnings(withheld, unchanged, base, head, failures),
 		danglingDependsOn(removedParents(base, head, withheld), dependsOnGraph(fluxObjects(head.objects))),
-		staleValues(base.warnings, head.warnings))
+		staleValues(base.warnings, head.warnings),
+		sopsChanged(shownBase, shownHead))
 	return result, nil
 }
 
@@ -374,8 +379,9 @@ func collectSide(runs []orchestrator.Rendered, which manifest.TreeSide) side {
 // per-side Tree). Two settings harden it for a tool that may be exposed:
 //   - AllowMissingKinds: Secret lets public/token-less renders proceed
 //     without the cluster's real secrets (a missing auth or valuesFrom Secret
-//     becomes a skip rather than a failure). flate itself never reads SOPS
-//     ciphertext, and cleartext Secret data never reaches a response
+//     becomes a skip rather than a failure). flate never decrypts SOPS
+//     ciphertext (an encrypted valuesFrom or substituteFrom key is
+//     unreadable), and cleartext Secret data never reaches a response
 //     regardless: konflate's own redact (see pairChanges) replaces every
 //     Secret data/stringData value on the diff path.
 //   - GitDepth bounds GitRepository source clones to a shallow single commit.
@@ -433,6 +439,12 @@ var stripAttrs = []string{"helm.sh/chart", "checksum/", "app.kubernetes.io/versi
 // carries a kustomize generator hash reads as a removal plus an addition when
 // its content changes. The result is sorted by parent then identity.
 //
+// Identity is read from the rendered document, not the normalized copy:
+// normalize changes an identity field only when SOPS encrypted it, and
+// pairing on sopsToken would collapse every such document under a parent into
+// one. A change is labelled with the normalized identity, which holds no
+// ciphertext.
+//
 // Equality is typed (reflect.DeepEqual over the normalized values), not byte
 // equality, so a pair differing only by Go type — replicas: 3 (int) vs 3.0
 // (float64) — survives as "changed" even though it marshals to the same YAML.
@@ -445,10 +457,11 @@ func pairChanges(base, head map[manifest.NamedResource][]map[string]any) []diff.
 		for parent, docs := range side {
 			for _, doc := range docs {
 				normalized := normalize(doc)
-				k := key{parent: parent, resource: manifest.DocIdentity(normalized)}
+				k := key{parent: parent, resource: manifest.DocIdentity(doc)}
 				c := pairs[k]
 				if c == nil {
-					c = &diff.Change{}
+					id := manifest.DocIdentity(normalized)
+					c = &diff.Change{Kind: id.Kind, Namespace: id.Namespace, Name: id.Name}
 					pairs[k] = c
 				}
 				if i == 0 {
@@ -475,7 +488,6 @@ func pairChanges(base, head map[manifest.NamedResource][]map[string]any) []diff.
 		default:
 			c.Status = "changed"
 		}
-		c.Kind, c.Namespace, c.Name = k.resource.Kind, k.resource.Namespace, k.resource.Name
 		c.Parent = parentLabel(k.parent)
 		out = append(out, *c)
 	}
@@ -483,12 +495,14 @@ func pairChanges(base, head map[manifest.NamedResource][]map[string]any) []diff.
 }
 
 // normalize returns the copy of a rendered document that pairChanges
-// compares: stripAttrs removed, ConfigMap binaryData summarized, and
-// konflate's secret/cert scrub (redact) applied. The copy also detaches the
-// change from the document flate lends for the lifetime of the run.
+// compares: stripAttrs removed, SOPS metadata removed, ConfigMap binaryData
+// summarized, and konflate's secret/cert/ciphertext scrub (redact) applied.
+// The copy also detaches the change from the document flate lends for the
+// lifetime of the run.
 func normalize(doc map[string]any) map[string]any {
 	c := manifest.DeepCopyMap(doc)
 	manifest.StripResourceAttributes(c, stripAttrs)
+	stripSOPSMetadata(c)
 	if manifest.DocKind(c) == manifest.KindConfigMap {
 		if binaryData, ok := c["binaryData"].(map[string]any); ok {
 			for k, v := range binaryData {
@@ -500,17 +514,47 @@ func normalize(doc map[string]any) map[string]any {
 	return c
 }
 
+// stripSOPSMetadata deletes a top-level sops block that is SOPS metadata: a
+// map with a non-empty mac string, as SOPS writes it (kustomize-controller
+// also keys on the mac). Flux decrypts a document of any kind that carries
+// one (unless decryption is off for it) and then applies it without the
+// block, but flate removes it only from core Secrets and ConfigMaps; left in,
+// its mac and lastmodified change on every sops edit.
+func stripSOPSMetadata(m map[string]any) {
+	if sops, ok := m["sops"].(map[string]any); ok {
+		if mac, _ := sops["mac"].(string); mac != "" {
+			delete(m, "sops")
+		}
+	}
+}
+
 // binaryDataSummary replaces a ConfigMap binaryData value with its size and a
 // content hash, so a changed blob still reads as a change without the diff
-// carrying the base64 payload.
+// carrying the base64 payload. SOPS ciphertext in it, raw (SOPS encrypted the
+// base64 text, so the value is not itself base64) or base64-wrapped (a chart's
+// b64enc of an encrypted value), is replaced by sopsToken before hashing, so a
+// re-encryption reads as unchanged while a change to the rest of the blob
+// still shows; a value that is nothing but ciphertext is sopsToken itself.
 func binaryDataSummary(v any) string {
 	s, ok := v.(string)
 	if !ok {
 		return "<redacted binary data>"
 	}
+	if redacted, ok := redactCiphertext(s); ok {
+		if redacted == sopsToken {
+			return sopsToken
+		}
+		s = redacted
+	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s))
 	if err != nil {
 		return fmt.Sprintf("<redacted binary data: %d base64 chars sha256:%s>", len(s), manifest.SHA256Hex([]byte(s))[:16])
+	}
+	if sopsCiphertext.Match(decoded) {
+		decoded = sopsCiphertext.ReplaceAllLiteral(decoded, []byte(sopsToken))
+		if string(decoded) == sopsToken {
+			return sopsToken
+		}
 	}
 	return fmt.Sprintf("<redacted binary data: %d bytes sha256:%s>", len(decoded), manifest.SHA256Hex(decoded)[:16])
 }
@@ -539,23 +583,26 @@ func unionKeys[K comparable, V any](ms ...map[K]V) []K {
 	return out
 }
 
-// redact is the secret/cert scrub normalize applies last. Both scrubs run
-// on the deep copy before the equality check so they never read as a change
-// (nor reach a response):
+// redact is the secret/cert/ciphertext scrub normalize applies last. Every
+// scrub runs on the deep copy before the equality check so it never reads as
+// a change (nor reaches a response):
 //
 //   - Secret data/stringData values — opaque and often render-random or
 //     sensitive; whether keys were added/removed still shows. This is the
-//     only Secret scrub: flate keeps SOPS ciphertext and removes only the
-//     SOPS metadata (manifest.SanitizeDocument), so cleartext Secret values
-//     flow through the render and are redacted here.
+//     load-bearing scrub: flate removes only SOPS metadata from a Secret
+//     (manifest.SanitizeDocument), so cleartext Secret values flow through
+//     the render and are redacted here.
 //   - PEM cert/key material anywhere (a chart-minted TLS cert, a CRD/
 //     webhook caBundle injected at render time) — different on every
 //     render, and flate leaves what a chart renders into output as it is.
+//   - SOPS ciphertext anywhere — flate keeps it verbatim in every kind, and
+//     renders a chart from encrypted HelmRelease values as they are, so it
+//     also lands inside chart output (see sopsToken).
 func redact(m map[string]any) {
 	if manifest.DocKind(m) == manifest.KindSecret {
 		redactSecretValues(m)
 	}
-	redactCerts(m)
+	redactStrings(m)
 }
 
 // redactSecretValues replaces every data / stringData value with a constant
@@ -574,28 +621,61 @@ func redactSecretValues(m map[string]any) {
 	}
 }
 
-// redactCerts walks the manifest and collapses any PEM certificate or key
-// (verbatim or base64-wrapped) to a stable token. Cert material outside Secrets
-// — a CRD's spec.conversion.webhook.clientConfig.caBundle, a webhook
-// configuration's caBundle, an APIService's caBundle — is injected at render
-// time (cert-manager ca-injector, or Helm genSignedCert) and differs on every
+// redactStrings walks the manifest and collapses any PEM certificate or key
+// (verbatim or base64-wrapped) to a stable token, and any SOPS ciphertext to
+// sopsToken. Cert material outside Secrets — a CRD's
+// spec.conversion.webhook.clientConfig.caBundle, a webhook configuration's
+// caBundle, an APIService's caBundle — is injected at render time
+// (cert-manager ca-injector, or Helm genSignedCert) and differs on every
 // render, so a verbatim diff is pure noise on any PR that re-renders the chart.
-func redactCerts(v any) any {
+func redactStrings(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, val := range t {
-			t[k] = redactCerts(val)
+			t[k] = redactStrings(val)
 		}
 	case []any:
 		for i, val := range t {
-			t[i] = redactCerts(val)
+			t[i] = redactStrings(val)
 		}
 	case string:
 		if token, ok := certToken(t); ok {
 			return token
 		}
+		if redacted, ok := redactCiphertext(t); ok {
+			return redacted
+		}
 	}
 	return v
+}
+
+// sopsToken stands in for SOPS ciphertext. konflate holds no key to decrypt
+// it, and a fresh sops encrypt or a data-key rotation re-encrypts every value
+// under a new key and IV, so the ciphertext changes with no plaintext change.
+// One constant token (no hash, size or type) keeps a re-encryption out of the
+// diff, but it can't tell an edit from a re-encryption, so the diff shows
+// neither; sopsChanged names the values whose ciphertext changed instead.
+// SOPS never encrypts map keys, so an added or removed key still shows.
+const sopsToken = "<sops-encrypted>"
+
+// sopsCiphertext matches one value as SOPS (aes/cipher.go) frames it. The
+// base64-only character classes end a match at its own closing bracket, so
+// ciphertext embedded in a larger string (a chart template interpolating an
+// encrypted value) is replaced in place and the rest of the string kept.
+var sopsCiphertext = regexp.MustCompile(`ENC\[AES256_GCM,data:[A-Za-z0-9+/=]*,iv:[A-Za-z0-9+/=]+,tag:[A-Za-z0-9+/=]+,type:[a-z]+\]`)
+
+// sopsCiphertextPrefix opens every SOPS ciphertext value; a string without it
+// holds none, so checking for it spares the common case the regexp.
+const sopsCiphertextPrefix = "ENC[AES256_GCM,"
+
+// redactCiphertext returns s with every SOPS ciphertext value replaced by
+// sopsToken, and whether s held any.
+func redactCiphertext(s string) (string, bool) {
+	if !strings.Contains(s, sopsCiphertextPrefix) {
+		return s, false
+	}
+	redacted := sopsCiphertext.ReplaceAllLiteralString(s, sopsToken)
+	return redacted, redacted != s
 }
 
 // certToken returns a stable placeholder for a PEM cert/key string (raw or
@@ -635,6 +715,133 @@ func pemToken(pem string) (string, bool) {
 		return "<public key>", true
 	}
 	return "", false
+}
+
+// sopsChanged returns a sops-changed caution for each resource whose
+// SOPS-encrypted values carry different ciphertext on the two sides. The diff
+// shows every such value as sopsToken, which can't tell an edit from a
+// re-encryption, so the caution names the values instead. Documents pair as
+// in pairChanges, and the top-level SOPS metadata is not a value (see
+// stripSOPSMetadata). A Secret's data and stringData are skipped, since those
+// values are redacted whether encrypted or not, and so is a value on one side
+// only, which the diff already shows.
+func sopsChanged(base, head map[manifest.NamedResource][]map[string]any) []api.Warning {
+	type key struct{ parent, resource manifest.NamedResource }
+	index := func(side map[manifest.NamedResource][]map[string]any) map[key]map[string]any {
+		out := map[key]map[string]any{}
+		for parent, docs := range side {
+			for _, doc := range docs {
+				out[key{parent, manifest.DocIdentity(doc)}] = doc
+			}
+		}
+		return out
+	}
+	heads := index(head)
+	byResource := map[string][]string{}
+	for k, baseDoc := range index(base) {
+		headDoc, ok := heads[k]
+		if !ok {
+			continue
+		}
+		baseDoc, headDoc = maps.Clone(baseDoc), maps.Clone(headDoc)
+		for _, doc := range []map[string]any{baseDoc, headDoc} {
+			stripSOPSMetadata(doc)
+			if k.resource.Kind == manifest.KindSecret {
+				delete(doc, "data")
+				delete(doc, "stringData")
+			}
+		}
+		if paths := changedCiphertext(baseDoc, headDoc); len(paths) > 0 {
+			label, _ := redactCiphertext(parentLabel(k.resource))
+			byResource[label] = append(byResource[label], paths...)
+		}
+	}
+	if len(byResource) == 0 {
+		return nil
+	}
+	out := make([]api.Warning, 0, len(byResource))
+	for _, label := range slices.Sorted(maps.Keys(byResource)) {
+		paths := slices.Compact(slices.Sorted(slices.Values(byResource[label])))
+		pronoun := "them"
+		if len(paths) == 1 {
+			pronoun = "it"
+		}
+		out = append(out, api.Warning{
+			Level:    api.LevelCaution,
+			Rule:     "sops-changed",
+			Resource: label,
+			Detail: fmt.Sprintf("SOPS-encrypted %s changed; konflate can't decrypt %s, so an edit and a re-encryption look the same",
+				listPaths(paths), pronoun),
+		})
+	}
+	return out
+}
+
+// changedCiphertext returns the path of each string leaf at which a and b
+// both hold SOPS ciphertext and the ciphertext differs, relative to a and b:
+// map keys are dotted and list indices bracketed (spec.values.hosts[0]). A
+// change only to the text around unchanged ciphertext is not one: the diff
+// shows it. A path is built only for a match, so the walk allocates nothing
+// for a document without changed ciphertext.
+func changedCiphertext(a, b any) []string {
+	var out []string
+	switch a := a.(type) {
+	case map[string]any:
+		b, ok := b.(map[string]any)
+		if !ok {
+			return nil
+		}
+		for k, v := range a {
+			for _, p := range changedCiphertext(v, b[k]) {
+				out = append(out, fieldPath(k, p))
+			}
+		}
+	case []any:
+		b, ok := b.([]any)
+		if !ok {
+			return nil
+		}
+		for i := range min(len(a), len(b)) {
+			for _, p := range changedCiphertext(a[i], b[i]) {
+				out = append(out, fieldPath(fmt.Sprintf("[%d]", i), p))
+			}
+		}
+	case string:
+		b, ok := b.(string)
+		if !ok || a == b || !strings.Contains(a, sopsCiphertextPrefix) || !strings.Contains(b, sopsCiphertextPrefix) {
+			return nil
+		}
+		ca, cb := sopsCiphertext.FindAllString(a, -1), sopsCiphertext.FindAllString(b, -1)
+		if len(ca) > 0 && len(cb) > 0 && !slices.Equal(ca, cb) {
+			return []string{""}
+		}
+	}
+	return out
+}
+
+// fieldPath joins a path segment (a map key or a bracketed list index) to the
+// path below it.
+func fieldPath(segment, rest string) string {
+	switch {
+	case rest == "":
+		return segment
+	case rest[0] == '[':
+		return segment + rest
+	}
+	return segment + "." + rest
+}
+
+// listPaths names paths for a sentence ("a", "a and b", "a, b and c"): at
+// most five of them, then a count of the rest.
+func listPaths(paths []string) string {
+	const named = 5
+	if len(paths) > named {
+		return fmt.Sprintf("%s and %d more", strings.Join(paths[:named], ", "), len(paths)-named)
+	}
+	if len(paths) == 1 {
+		return paths[0]
+	}
+	return strings.Join(paths[:len(paths)-1], ", ") + " and " + paths[len(paths)-1]
 }
 
 // renderFailures converts flate's per-side Result.Failed into the API shape:
