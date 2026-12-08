@@ -52,6 +52,19 @@ front.
    shows up as a changed `HelmRelease`/`OCIRepository` resource in the diff; its
    effect on the running images surfaces here.)
 
+   The **render failures** signal lists every object flate could not render on
+   either side. A failure that is not only on the head is labelled with its
+   side: _base only_ (it fails on the merge-base but not on the PR's head) or
+   _also on base_. Every render failure fails the check, whichever side it is
+   on, as it does for `flate diff`. A side flate could not finish rendering
+   (`render incomplete`, e.g. a reconcile that did not converge) fails it too,
+   since its diff can miss changes or show changes that are not real. Whatever
+   sits under a parent a side could not render — failed, blocked by a failed
+   dependency, suspended or skipped — is withheld from the diff rather than
+   shown as a wholesale add or remove; a withheld parent that no render
+   failure explains (a suspended or skipped one, say) is disclosed as a
+   `diff-withheld` caution, and the count shows as _N withheld_.
+
 5. The three-panel web UI renders it — PRs on the left, changed resources in the
    middle, the diff on the right — and updates live over a websocket as renders
    complete. Diff rendering runs in a bounded, per-PR-coalescing job queue.
@@ -185,7 +198,7 @@ Above the PR list, a row of pills summarises the open set and doubles as a one-c
 | Pill         | Colour | Shows                                                                                                                                                                                                                                |
 | ------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **open**     | blue   | The default view — every open, non-hidden PR.                                                                                                                                                                                        |
-| **failure**  | red    | PRs with at least one resource flate could not render (broken templating), surfaced before merge.                                                                                                                                    |
+| **failure**  | red    | PRs with at least one resource flate could not render on either side (broken templating), surfaced before merge.                                                                                                                     |
 | **blocking** | red    | PRs with a finding that means the change cannot deploy — today an image reference its registry lacks (`KONFLATE_VERIFY_IMAGES`). Fails the check.                                                                                    |
 | **caution**  | amber  | PRs carrying a heuristic danger flag — data-loss, privilege, RBAC, availability, or a major version bump. Advisory only; a caution never fails the check.                                                                            |
 | **routine**  | green  | PRs whose diff is **only** container-image and/or chart-version changes — the `helm.sh/chart` / `app.kubernetes.io/version` labels and Flux source version refs — with no cautions and no failures. The ordinary Renovate/Flux bump. |
@@ -522,12 +535,12 @@ interval), so the diff is normally ready by the time CI asks anyway.
 carries an `X-Konflate-Render-Status` header, so the same request that fetches
 the comment also tells CI whether to pass:
 
-| Value      | Meaning                                                                                                 |
-| ---------- | ------------------------------------------------------------------------------------------------------- |
-| `ok`       | Rendered cleanly.                                                                                       |
-| `failures` | Rendered, but one or more resources failed to render (the diff is shown, minus those).                  |
-| `error`    | The render itself errored — no diff produced.                                                           |
-| `pending`  | Still rendering. The Markdown path `503`s until a terminal verdict, so `--retry` never leaves you here. |
+| Value      | Meaning                                                                                                                                                       |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ok`       | Rendered cleanly.                                                                                                                                             |
+| `failures` | Rendered, but one or more resources failed to render on either side (the diff is shown, minus what they withheld), or flate could not finish a side's render. |
+| `error`    | The render itself errored — no diff produced.                                                                                                                 |
+| `pending`  | Still rendering. The Markdown path `503`s until a terminal verdict, so `--retry` never leaves you here.                                                       |
 
 ```bash
 status=$(curl -fsS --retry 10 --retry-delay 3 -H 'Accept: text/markdown' \

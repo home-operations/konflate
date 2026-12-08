@@ -40,6 +40,7 @@ export interface RowPreview {
   images?: ImageChange[];
   failures?: RenderFailure[];
   truncated?: number;
+  withheld?: number;
 }
 
 interface Store {
@@ -423,6 +424,7 @@ async function loadPreview(n: number, headSha: string): Promise<void> {
         images: d.images ?? [],
         failures: d.failures ?? [],
         truncated: d.truncated,
+        withheld: d.withheld,
       };
     } else if (env.status === 'error') {
       store.previews[n] = { state: 'error', headSha, error: env.error ?? 'render failed' };

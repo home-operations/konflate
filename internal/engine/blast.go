@@ -3,54 +3,13 @@ package engine
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
 	"github.com/home-operations/flate/pkg/manifest"
-	"github.com/home-operations/flate/pkg/orchestrator"
 
 	"github.com/home-operations/konflate/internal/api"
 )
-
-// parentSet returns the producing parents on one side (the keys of a render's
-// Manifests map: every Kustomization/HelmRelease that rendered, even to zero
-// docs) — the authoritative "this parent exists on this side" set.
-func parentSet(manifests map[manifest.NamedResource][]map[string]any) map[manifest.NamedResource]struct{} {
-	out := make(map[manifest.NamedResource]struct{}, len(manifests))
-	for id := range manifests {
-		out[id] = struct{}{}
-	}
-	return out
-}
-
-// headDependsOnGraph returns the dependsOnGraph of the run's head side. The
-// Kustomizations and HelmReleases come from flate's selection of the head
-// tree, which lends them until the run closes. When flate renders
-// changed-only, the selection holds only the parents in the namespaces the
-// change touches, so the graph lacks the dependsOn of parents elsewhere, and
-// of an unchanged HelmRelease flate did not load. Selection restates the render
-// error for the selected resources; those failures already reach the diff as
-// render failures, so only a selection flate could not make at all is an error.
-func headDependsOnGraph(run *orchestrator.Run) (map[manifest.NamedResource][]manifest.NamedResource, error) {
-	out := map[manifest.NamedResource][]manifest.NamedResource{}
-	for _, rendered := range run.Results {
-		if rendered.ID.Side != manifest.TreeHead {
-			continue
-		}
-		selected, projection := run.Select([]manifest.TreeID{rendered.ID}, []manifest.NamedResource{
-			{Group: manifest.FluxKustomizeDomain, Kind: manifest.KindKustomization},
-			{Group: manifest.HelmReleaseDomain, Kind: manifest.KindHelmRelease},
-		}, nil)
-		if selected == nil {
-			return nil, fmt.Errorf("select the head parents: %w", projection.Selected)
-		}
-		for _, selection := range selected {
-			maps.Copy(out, dependsOnGraph(selection.Objects))
-		}
-	}
-	return out, nil
-}
 
 // dependsOnGraph rebuilds the declared spec.dependsOn graph (dependent → its
 // dependencies) from the Kustomizations and HelmReleases of a rendered tree.
@@ -83,29 +42,25 @@ func sortByResource(w []api.Warning) {
 	slices.SortFunc(w, func(a, b api.Warning) int { return cmp.Compare(a.Resource, b.Resource) })
 }
 
-// danglingDependsOn flags parents the PR REMOVES (a key in the base render's
-// parent set, absent from the head's) that surviving resources still declare a
+// danglingDependsOn flags parents the PR REMOVES (gone: the parents
+// removedParents proves removed) that surviving resources still declare a
 // spec.dependsOn on — a reconciliation those dependents will wedge on after
 // merge. headDependsOn is the head side's dependsOnGraph (dependent → its
-// dependencies).
-// A dependency that never rendered (a typo / always-missing target) is out of
-// scope — only genuine removals are flagged. One caution per removed-and-still-
-// referenced parent. A dependent missing from the graph (see
-// headDependsOnGraph) is not counted, so the caution can under-report.
+// dependencies). A dependency that never rendered (a typo / always-missing
+// target) or that flate could not render on head is out of scope — only
+// genuine removals are flagged. One caution per removed-and-still-referenced
+// parent. A dependent missing from the graph (see dependsOnGraph) is not
+// counted, so the caution can under-report.
 func danglingDependsOn(
-	baseParents, headParents map[manifest.NamedResource]struct{},
+	gone map[manifest.NamedResource]struct{},
 	headDependsOn map[manifest.NamedResource][]manifest.NamedResource,
 ) []api.Warning {
 	byRemoved := map[manifest.NamedResource][]manifest.NamedResource{}
 	for dependent, deps := range headDependsOn {
 		for _, dep := range deps {
-			if _, stillRendered := headParents[dep]; stillRendered {
-				continue // the dependency still exists in head — not dangling
+			if _, ok := gone[dep]; ok {
+				byRemoved[dep] = append(byRemoved[dep], dependent)
 			}
-			if _, wasRendered := baseParents[dep]; !wasRendered {
-				continue // never rendered (typo / always-missing) — not a removal
-			}
-			byRemoved[dep] = append(byRemoved[dep], dependent)
 		}
 	}
 	if len(byRemoved) == 0 {

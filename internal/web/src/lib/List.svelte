@@ -316,6 +316,7 @@
           >
         {/if}
         {#if pv.truncated}<span class="pv-trunc">{pv.truncated} not shown</span>{/if}
+        {#if pv.withheld}<span class="pv-trunc">{pv.withheld} withheld</span>{/if}
       </div>
     </div>
 

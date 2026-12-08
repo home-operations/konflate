@@ -1,0 +1,269 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/home-operations/konflate/internal/api"
+)
+
+// fixtureTrees copies testdata/cluster into a fresh base and a fresh head
+// tree. The cluster's GitRepository is self-aliased (selfURLs), so every
+// source, the local chart included, resolves inside the tree: no network.
+func fixtureTrees(t *testing.T) (base, head string) {
+	t.Helper()
+	var trees [2]string
+	for i := range trees {
+		trees[i] = t.TempDir()
+		if err := os.CopyFS(trees[i], os.DirFS("testdata/cluster")); err != nil {
+			t.Fatalf("copy fixture: %v", err)
+		}
+	}
+	return trees[0], trees[1]
+}
+
+// edit replaces the one occurrence of old in tree/path with replacement.
+func edit(t *testing.T, tree, path, old, replacement string) {
+	t.Helper()
+	file := filepath.Join(tree, path)
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if strings.Count(string(b), old) != 1 {
+		t.Fatalf("%s: want exactly one %q", path, old)
+	}
+	if err := os.WriteFile(file, []byte(strings.Replace(string(b), old, replacement, 1)), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// entryParent labels the batch of flate's internal entry Kustomization (the
+// cluster path, root): flate gives it the namespace "\x00", which parentLabel
+// keeps verbatim.
+const entryParent = "Kustomization \x00/root"
+
+// TestDiffTrees drives the real render path (flate RenderTrees, the paired
+// selection, withholding, pairing, diff.Render and the engine cautions)
+// against one fixture cluster with small per-case edits: a GitRepository, a
+// Kustomization apps holding HelmRelease default/demo (a local chart emitting
+// a ConfigMap and a PVC), and a Kustomization extra that dependsOn apps. The
+// expectations were observed with flate v0.8.1. No t.Parallel: RenderTrees
+// sets flate's process-wide egress guard.
+func TestDiffTrees(t *testing.T) {
+	breakApps := func(t *testing.T, tree string) {
+		edit(t, tree, "apps/kustomization.yaml", "resources: [helmrelease.yaml]", "resources: [helmrelease.yaml, missing.yaml]")
+	}
+	dropExtraDependsOn := func(t *testing.T, tree string) {
+		edit(t, tree, "root/cluster.yaml", "  dependsOn:\n    - name: apps\n", "")
+	}
+	// addAppsPVC gives KS apps a PersistentVolumeClaim of its own, next to HR
+	// demo, so a phantom removal of apps' batch would raise removed-pvc.
+	addAppsPVC := func(t *testing.T, trees ...string) {
+		for _, tree := range trees {
+			edit(t, tree, "apps/helmrelease.yaml", "greeting: hi\n", "greeting: hi\n---\napiVersion: v1\nkind: PersistentVolumeClaim\n"+
+				"metadata:\n  name: shared-data\n  namespace: default\nspec:\n  accessModes: [ReadWriteOnce]\n"+
+				"  resources:\n    requests:\n      storage: 1Gi\n")
+		}
+	}
+	// A PR that drops extra's dependsOn on apps and edits extra: flate renders
+	// the unchanged apps on the dependsOn side only, as a prerequisite.
+	extraOnly := []string{
+		"changed ConfigMap default/extra < Kustomization flux-system/extra",
+		"changed Kustomization flux-system/extra < " + entryParent,
+	}
+	type failure struct {
+		parent string
+		side   api.FailureSide
+		prefix string // the message starts with it
+	}
+	appsFailed := failure{"Kustomization flux-system/apps", "", "kustomize build ./apps: "}
+	extraBlocked := failure{"Kustomization flux-system/extra", "", "dependencies failed: Kustomization.kustomize.toolkit.fluxcd.io/flux-system/apps: kustomize build"}
+	on := func(f failure, side api.FailureSide) failure { f.side = side; return f }
+
+	cases := []struct {
+		name string
+		// prepare edits the two copies; swap renders head as the base and base
+		// as the head.
+		prepare  func(t *testing.T, base, head string)
+		swap     bool
+		changes  []string // "status Kind ns/name < parent"
+		failures []failure
+		withheld int
+		warnings []string // "rule Resource"
+	}{
+		{
+			name: "values",
+			prepare: func(t *testing.T, _, head string) {
+				edit(t, head, "apps/helmrelease.yaml", "greeting: hi", "greeting: hello")
+			},
+			changes: []string{
+				"changed ConfigMap default/demo-output < HelmRelease default/demo",
+				"changed HelmRelease default/demo < Kustomization flux-system/apps",
+			},
+		},
+		{
+			// The failed KS's own output, its blocked dependent's and its child
+			// HelmRelease's (unavailable, not failed) are withheld on both sides:
+			// no phantom removals, no removed-pvc, no dangling-dependson.
+			name: "break-head",
+			prepare: func(t *testing.T, _, head string) {
+				breakApps(t, head)
+				edit(t, head, "extra/configmap.yaml", `a: "1"`, `a: "2"`)
+			},
+			failures: []failure{on(appsFailed, api.SideHead), on(extraBlocked, api.SideHead)},
+			withheld: 1, // HelmRelease default/demo
+		},
+		{
+			// The same pair reversed: the PR fixes the render. flate withholds the
+			// head's restored output too.
+			name: "fix",
+			prepare: func(t *testing.T, _, head string) {
+				breakApps(t, head)
+				edit(t, head, "extra/configmap.yaml", `a: "1"`, `a: "2"`)
+			},
+			swap:     true,
+			failures: []failure{on(appsFailed, api.SideBase), on(extraBlocked, api.SideBase)},
+			withheld: 1,
+		},
+		{
+			// A failure the PR does not fix masks the PR's own change under it.
+			name: "pre-existing",
+			prepare: func(t *testing.T, base, head string) {
+				breakApps(t, base)
+				breakApps(t, head)
+				edit(t, head, "apps/helmrelease.yaml", "greeting: hi", "greeting: hello")
+			},
+			failures: []failure{on(appsFailed, api.SideBoth), on(extraBlocked, api.SideBoth)},
+		},
+		{
+			// Suspension reaches konflate only through the paired selection: the
+			// KS's output is withheld and disclosed, its own doc change still shows.
+			name: "suspend-head",
+			prepare: func(t *testing.T, base, head string) {
+				dropExtraDependsOn(t, base)
+				dropExtraDependsOn(t, head)
+				edit(t, head, "root/cluster.yaml", "  path: ./apps\n", "  path: ./apps\n  suspend: true\n")
+			},
+			changes:  []string{"changed Kustomization flux-system/apps < " + entryParent},
+			withheld: 1,
+			warnings: []string{"diff-withheld Kustomization flux-system/apps", "suspends Kustomization flux-system/apps"},
+		},
+		{
+			// apps rendered on base only as extra's prerequisite, and the head
+			// reports it Unchanged: its batch pairs as nothing, so no phantom
+			// removal of HR demo or the PVC, and no removed-pvc.
+			name: "remove-dependson",
+			prepare: func(t *testing.T, base, head string) {
+				addAppsPVC(t, base, head)
+				dropExtraDependsOn(t, head)
+				edit(t, head, "extra/configmap.yaml", `a: "1"`, `a: "2"`)
+			},
+			changes: extraOnly,
+		},
+		{
+			// The reverse: apps renders on head only. No phantom addition.
+			name: "add-dependson",
+			prepare: func(t *testing.T, base, head string) {
+				addAppsPVC(t, base, head)
+				dropExtraDependsOn(t, head)
+				edit(t, head, "extra/configmap.yaml", `a: "1"`, `a: "2"`)
+			},
+			swap:    true,
+			changes: extraOnly,
+		},
+		{
+			// A genuine removal: the entry batch rendered on both sides and the
+			// head's lacks KS apps, so everything under it is removed and extra's
+			// dependsOn dangles. extra itself is blocked and withheld.
+			name: "remove-ks",
+			prepare: func(t *testing.T, _, head string) {
+				edit(t, head, "root/cluster.yaml", "---\napiVersion: kustomize.toolkit.fluxcd.io/v1\nkind: Kustomization\n"+
+					"metadata:\n  name: apps\n  namespace: flux-system\nspec:\n  interval: 10m\n  path: ./apps\n  prune: true\n"+
+					"  sourceRef:\n    kind: GitRepository\n    name: flux-system\n", "")
+			},
+			changes: []string{
+				"removed ConfigMap default/demo-output < HelmRelease default/demo",
+				"removed HelmRelease default/demo < Kustomization flux-system/apps",
+				"removed Kustomization flux-system/apps < " + entryParent,
+				"removed PersistentVolumeClaim default/demo-data < HelmRelease default/demo",
+			},
+			failures: []failure{{
+				"Kustomization flux-system/extra", api.SideHead,
+				"dependencies failed: Kustomization.kustomize.toolkit.fluxcd.io/flux-system/apps: dependency not found",
+			}},
+			warnings: []string{"dangling-dependson Kustomization flux-system/apps", "removed-pvc PersistentVolumeClaim default/demo-data"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, head := fixtureTrees(t)
+			tc.prepare(t, base, head)
+			if tc.swap {
+				base, head = head, base
+			}
+			// An explicit KubeVersion: Helm defaults to 1.20 under testing.Testing().
+			// Each case gets its own cache, since flate persists renders there.
+			e := &flateEngine{
+				clusterPath: "root",
+				selfURLs:    []string{"https://example.test/cluster.git"},
+				cacheDir:    t.TempDir(),
+				concurrency: 4,
+				kubeVersion: "v1.34.0",
+			}
+			got, err := e.diffTrees(t.Context(), base, head, api.PR{Number: 1, HeadSHA: "x"})
+			if err != nil {
+				t.Fatalf("diffTrees: %v", err)
+			}
+
+			changes := make([]string, 0, len(got.Resources))
+			for _, r := range got.Resources {
+				changes = append(changes, r.Status+" "+r.Kind+" "+r.Name+" < "+r.Parent)
+			}
+			slices.Sort(changes)
+			if !slices.Equal(changes, tc.changes) {
+				t.Errorf("changes = %q, want %q", changes, tc.changes)
+			}
+
+			if len(got.Failures) != len(tc.failures) {
+				t.Errorf("failures = %+v, want %d", got.Failures, len(tc.failures))
+			}
+			for i, want := range tc.failures {
+				if i >= len(got.Failures) {
+					break
+				}
+				f := got.Failures[i]
+				if f.Parent != want.parent || f.Side != want.side || !strings.HasPrefix(f.Message, want.prefix) {
+					t.Errorf("failure[%d] = %+v, want %s on %q, message starting %q", i, f, want.parent, want.side, want.prefix)
+				}
+			}
+
+			if got.Withheld != tc.withheld {
+				t.Errorf("withheld = %d, want %d", got.Withheld, tc.withheld)
+			}
+
+			warnings := make([]string, 0, len(got.Warnings))
+			for _, w := range got.Warnings {
+				warnings = append(warnings, w.Rule+" "+w.Resource)
+			}
+			slices.Sort(warnings)
+			if !slices.Equal(warnings, tc.warnings) {
+				t.Errorf("warnings = %q, want %q", warnings, tc.warnings)
+			}
+			for _, w := range got.Warnings {
+				if w.Rule == "dangling-dependson" && !strings.Contains(w.Detail, "Kustomization flux-system/extra") {
+					t.Errorf("dangling-dependson must name the dependent extra: %q", w.Detail)
+				}
+				if w.Rule == "diff-withheld" && !strings.HasPrefix(w.Detail, "suspended on head") {
+					t.Errorf("diff-withheld must say the KS is suspended on head: %q", w.Detail)
+				}
+			}
+			if got.Routine {
+				t.Error("no fixture case is a routine image/chart-version bump")
+			}
+		})
+	}
+}

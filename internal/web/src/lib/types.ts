@@ -31,7 +31,7 @@ export interface Signals {
   caution: number; // caution-tier warnings (advisory → neutral check)
   blocking: number; // blocking-tier warnings (fail the check), e.g. image-not-found
   images: number;
-  failures: number;
+  failures: number; // render failures on either side
   routine: boolean; // only image/chart-version changed, nothing flagged
 }
 
@@ -84,6 +84,10 @@ export interface ImageChange {
 export interface RenderFailure {
   parent: string;
   message: string;
+  // Where it failed; absent on 'render incomplete' entries (whose message
+  // names the side when flate's error does) and on persisted diffs that record
+  // no side. Every failure fails the check, whichever side it is on.
+  side?: 'base' | 'head' | 'both';
 }
 
 export interface Warning {
@@ -163,6 +167,7 @@ export interface DiffResult {
   tree: DiffTreeParent[] | null;
   resources: DiffResource[] | null;
   truncated?: number; // resources omitted because the diff exceeded the render cap; 0/absent = complete
+  withheld?: number; // parents whose changes were left out because a side couldn't render them, not counting those listed in failures
 }
 
 export interface DiffEnvelope {
