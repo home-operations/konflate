@@ -255,14 +255,16 @@ type Config struct {
 
 	// CacheTTL is the age at which an unused entry of the on-disk source cache
 	// (Helm charts, OCI layers, git sources) is due for removal. It has no
-	// effect: flate's SDK has no cache sweep, so konflate does not prune the
-	// cache — every distinct source a PR ever rendered stays on the
-	// (operator-mounted) volume until an operator runs `flate cache gc`
-	// against it. In Go duration form.
+	// effect: flate's SDK has no per-entry cache sweep. konflate bounds the
+	// cache instead by discarding flate's whole store between renders once
+	// its index outgrows a fixed size (see engine.PruneRenderCache). In Go
+	// duration form.
 	CacheTTL time.Duration `env:"KONFLATE_CACHE_TTL" envDefault:"168h"` // 7d
 
-	// CloneDir is the base directory for ephemeral per-diff PR head/base
-	// clones. Cleaned up after each diff job completes.
+	// CloneDir is the base directory for the per-diff PR head/base trees,
+	// which are removed after each diff job completes. Each process also keeps
+	// a work-<i> directory and its lock file there, so trees land at the same
+	// paths diff after diff (see gitclone.Mirror). It must support flock(2).
 	CloneDir string `env:"KONFLATE_CLONE_DIR"`
 
 	// MaxDiffConcurrency is the maximum number of diff jobs that may run

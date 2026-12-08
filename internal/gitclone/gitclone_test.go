@@ -554,10 +554,261 @@ func TestMirror_Reuse(t *testing.T) {
 	}
 	t.Cleanup(second.Cleanup)
 	assertMergeBaseTrees(t, second)
-	// Distinct working dirs each render; the persistent bare repo is shared.
+	// first is still held, so second gets its own working dir; the persistent
+	// bare repo is shared.
 	if first.HeadDir == second.HeadDir {
-		t.Error("expected a fresh working tree per render")
+		t.Error("two live results share a working tree")
 	}
+}
+
+// trees renders the fixture PR through m and cleans up at the end of the test.
+func trees(t *testing.T, m *Mirror) *Result {
+	t.Helper()
+	res, err := m.Trees(t.Context(), "refs/heads/feature", "master")
+	if err != nil {
+		t.Fatalf("Trees: %v", err)
+	}
+	t.Cleanup(res.Cleanup)
+	return res
+}
+
+// slotsHeld reports how many slots m currently marks as held.
+func slotsHeld(m *Mirror) int {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	n := 0
+	for _, held := range m.slots {
+		if held {
+			n++
+		}
+	}
+	return n
+}
+
+// TestMirror_WorkDirSlots pins the work-directory reuse flate's path-keyed
+// cache depends on: live results never share a directory, a released
+// directory is handed to the next render at the same path, and a repeat
+// Cleanup can't free a slot another render has since taken.
+func TestMirror_WorkDirSlots(t *testing.T) {
+	t.Parallel()
+	src := buildRepo(t)
+	m := newTestMirror(t, src)
+
+	a, b := trees(t, m), trees(t, m)
+	if a.HeadDir == b.HeadDir || a.BaseDir == b.BaseDir {
+		t.Fatalf("live results share a work dir: %s and %s", a.HeadDir, b.HeadDir)
+	}
+	if want := filepath.Join(m.cloneDir, "work-0", "slot-0", "head"); a.HeadDir != want {
+		t.Errorf("first result head = %s, want %s", a.HeadDir, want)
+	}
+	assertMergeBaseTrees(t, a)
+
+	a.Cleanup()
+	if _, err := os.Stat(filepath.Dir(a.HeadDir)); !os.IsNotExist(err) {
+		t.Errorf("Cleanup left the work dir behind (err=%v)", err)
+	}
+	c := trees(t, m)
+	if c.HeadDir != a.HeadDir || c.BaseDir != a.BaseDir {
+		t.Errorf("released slot not reused: got %s, want %s", c.HeadDir, a.HeadDir)
+	}
+	assertMergeBaseTrees(t, c)
+
+	a.Cleanup() // repeat: must not free the slot c now holds
+	d := trees(t, m)
+	if d.HeadDir == c.HeadDir || d.HeadDir == b.HeadDir {
+		t.Errorf("repeat Cleanup freed a held slot: d=%s c=%s b=%s", d.HeadDir, c.HeadDir, b.HeadDir)
+	}
+	if _, err := os.Stat(c.HeadDir); err != nil {
+		t.Errorf("repeat Cleanup removed a live result's trees: %v", err)
+	}
+}
+
+// TestMirror_WorkRootIsExclusive covers two processes sharing one clone dir,
+// as two containers that both run as PID 1 would: each claims its own work
+// root, so neither ever extracts into or removes the other's trees. Leftovers
+// in a root nobody holds are cleared when it is claimed.
+func TestMirror_WorkRootIsExclusive(t *testing.T) {
+	t.Parallel()
+	src := buildRepo(t)
+	cloneDir := t.TempDir()
+	leftover := filepath.Join(cloneDir, "work-0", "slot-3", "head", "stale.yaml")
+	if err := os.MkdirAll(filepath.Dir(leftover), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(leftover, []byte("left by a crashed process\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Separate lock handles conflict even within one process, so two
+	// Mirrors stand in for two processes.
+	m1 := NewMirror(t.TempDir(), cloneDir, src, nil, 0)
+	m2 := NewMirror(t.TempDir(), cloneDir, src, nil, 0)
+	a, b := trees(t, m1), trees(t, m2)
+
+	if want := filepath.Join(cloneDir, "work-0", "slot-0", "head"); a.HeadDir != want {
+		t.Errorf("first mirror head = %s, want %s", a.HeadDir, want)
+	}
+	if want := filepath.Join(cloneDir, "work-1", "slot-0", "head"); b.HeadDir != want {
+		t.Errorf("second mirror head = %s, want %s", b.HeadDir, want)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Errorf("leftover survived claiming its root (err=%v)", err)
+	}
+	b.Cleanup()
+	assertMergeBaseTrees(t, a)
+}
+
+// TestMirror_SkipsUnclearableSlot covers a leftover the process can't delete:
+// the slot holding it is skipped from then on, instead of failing every diff
+// that would otherwise land on it.
+func TestMirror_SkipsUnclearableSlot(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete the read-only leftover")
+	}
+	src := buildRepo(t)
+	m := newTestMirror(t, src)
+	trees(t, m).Cleanup() // claims the work root
+
+	sub := filepath.Join(m.workRoot, "slot-0", "head", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+
+	for range 3 {
+		res := trees(t, m)
+		if want := filepath.Join(m.workRoot, "slot-1", "head"); res.HeadDir != want {
+			t.Fatalf("head = %s, want %s (slot-0 can't be cleared)", res.HeadDir, want)
+		}
+		assertMergeBaseTrees(t, res)
+		res.Cleanup()
+	}
+}
+
+// TestMirror_FailedTreesFreesSlot covers Trees failing while it prepares a
+// slot: no slot stays held, and the next call succeeds at the same path.
+func TestMirror_FailedTreesFreesSlot(t *testing.T) {
+	t.Parallel()
+	src := buildRepo(t)
+	m := newTestMirror(t, src)
+	first := trees(t, m)
+	want := first.HeadDir
+	first.Cleanup()
+
+	// A file where the work root should be makes preparing any slot fail.
+	if err := os.RemoveAll(m.workRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.workRoot, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := m.Trees(t.Context(), "refs/heads/feature", "master"); err == nil {
+		res.Cleanup()
+		t.Fatal("Trees succeeded without a usable work root")
+	}
+	if n := slotsHeld(m); n != 0 {
+		t.Errorf("failed Trees left %d slots held", n)
+	}
+
+	if err := os.Remove(m.workRoot); err != nil {
+		t.Fatal(err)
+	}
+	if res := trees(t, m); res.HeadDir != want {
+		t.Errorf("head after recovery = %s, want %s", res.HeadDir, want)
+	}
+}
+
+// TestMirror_FailedExtractFreesSlot covers Trees failing or panicking while it
+// extracts: the slot is freed and its directory removed, and the next call
+// succeeds at the same path. Not parallel: it swaps extract.
+func TestMirror_FailedExtractFreesSlot(t *testing.T) {
+	src := buildRepo(t)
+	m := newTestMirror(t, src)
+	first := trees(t, m)
+	want := first.HeadDir
+	first.Cleanup()
+
+	orig := extract
+	t.Cleanup(func() { extract = orig })
+	for _, panics := range []bool{false, true} {
+		extract = func(c *object.Commit, dir string) error {
+			if err := orig(c, dir); err != nil {
+				return err
+			}
+			if filepath.Base(dir) != "head" {
+				return nil
+			}
+			if panics {
+				panic("extract failed")
+			}
+			return errors.New("extract failed")
+		}
+		func() {
+			defer func() {
+				if r := recover(); (r != nil) != panics {
+					t.Errorf("panics=%v: recovered %v", panics, r)
+				}
+			}()
+			if res, err := m.Trees(t.Context(), "refs/heads/feature", "master"); err == nil {
+				res.Cleanup()
+				t.Errorf("panics=%v: Trees succeeded despite the failed extraction", panics)
+			}
+		}()
+		if n := slotsHeld(m); n != 0 {
+			t.Errorf("panics=%v: failed Trees left %d slots held", panics, n)
+		}
+		if _, err := os.Stat(filepath.Dir(want)); !os.IsNotExist(err) {
+			t.Errorf("panics=%v: failed Trees left its work dir behind (err=%v)", panics, err)
+		}
+	}
+
+	extract = orig
+	res := trees(t, m) // would block if the panic had left mu held
+	if res.HeadDir != want {
+		t.Errorf("head after recovery = %s, want %s", res.HeadDir, want)
+	}
+	assertMergeBaseTrees(t, res)
+}
+
+// TestMirror_FailedCleanupKeepsSlot covers a Cleanup that can't remove the
+// trees: the slot stays held, so no later diff lands on what is left.
+func TestMirror_FailedCleanupKeepsSlot(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete the read-only dir")
+	}
+	src := buildRepo(t)
+	m := newTestMirror(t, src)
+	a := trees(t, m)
+
+	sub := filepath.Join(a.HeadDir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+
+	a.Cleanup()
+	if n := slotsHeld(m); n != 1 {
+		t.Errorf("slots held after a failed Cleanup = %d, want 1", n)
+	}
+	b := trees(t, m)
+	if want := filepath.Join(m.workRoot, "slot-1", "head"); b.HeadDir != want {
+		t.Errorf("head = %s, want %s (slot-0 still holds a leftover)", b.HeadDir, want)
+	}
+	assertMergeBaseTrees(t, b)
 }
 
 // TestMirror_Concurrent runs several renders against one mirror at once: the
