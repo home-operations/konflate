@@ -281,7 +281,9 @@ func (m *Mirror) takeSlot() (int, string, error) {
 		dir := filepath.Join(m.workRoot, fmt.Sprintf("slot-%d", slot))
 		err := os.RemoveAll(dir)
 		if err == nil {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			// Owner-only, like the work root MkdirAll creates on first use: the
+			// trees can hold a private repository's files.
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				m.releaseSlot(slot)
 				return 0, "", fmt.Errorf("gitclone: work dir: %w", err)
 			}

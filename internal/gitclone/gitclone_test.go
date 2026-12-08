@@ -586,9 +586,10 @@ func slotsHeld(m *Mirror) int {
 }
 
 // TestMirror_WorkDirSlots pins the work-directory reuse flate's path-keyed
-// cache depends on: live results never share a directory, a released
-// directory is handed to the next render at the same path, and a repeat
-// Cleanup can't free a slot another render has since taken.
+// cache depends on: live results never share a directory, work dirs are
+// owner-only, a released directory is handed to the next render at the same
+// path, and a repeat Cleanup can't free a slot another render has since
+// taken.
 func TestMirror_WorkDirSlots(t *testing.T) {
 	t.Parallel()
 	src := buildRepo(t)
@@ -600,6 +601,15 @@ func TestMirror_WorkDirSlots(t *testing.T) {
 	}
 	if want := filepath.Join(m.cloneDir, "work-0", "slot-0", "head"); a.HeadDir != want {
 		t.Errorf("first result head = %s, want %s", a.HeadDir, want)
+	}
+	for _, dir := range []string{filepath.Dir(a.HeadDir), m.workRoot} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+			t.Errorf("%s is open to other users (mode %v)", dir, perm)
+		}
 	}
 	assertMergeBaseTrees(t, a)
 
