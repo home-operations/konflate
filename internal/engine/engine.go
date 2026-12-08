@@ -722,9 +722,10 @@ func pemToken(pem string) (string, bool) {
 // shows every such value as sopsToken, which can't tell an edit from a
 // re-encryption, so the caution names the values instead. Documents pair as
 // in pairChanges, and the top-level SOPS metadata is not a value (see
-// stripSOPSMetadata). A Secret's data and stringData are skipped, since those
-// values are redacted whether encrypted or not, and so is a value on one side
-// only, which the diff already shows.
+// stripSOPSMetadata). A ConfigMap's base64-wrapped binaryData ciphertext is
+// decoded first, as binaryDataSummary decodes it. A Secret's data and
+// stringData are skipped, since those values are redacted whether encrypted
+// or not, and so is a value on one side only, which the diff already shows.
 func sopsChanged(base, head map[manifest.NamedResource][]map[string]any) []api.Warning {
 	type key struct{ parent, resource manifest.NamedResource }
 	index := func(side map[manifest.NamedResource][]map[string]any) map[key]map[string]any {
@@ -746,9 +747,12 @@ func sopsChanged(base, head map[manifest.NamedResource][]map[string]any) []api.W
 		baseDoc, headDoc = maps.Clone(baseDoc), maps.Clone(headDoc)
 		for _, doc := range []map[string]any{baseDoc, headDoc} {
 			stripSOPSMetadata(doc)
-			if k.resource.Kind == manifest.KindSecret {
+			switch k.resource.Kind {
+			case manifest.KindSecret:
 				delete(doc, "data")
 				delete(doc, "stringData")
+			case manifest.KindConfigMap:
+				decodeCiphertextBinaryData(doc)
 			}
 		}
 		if paths := changedCiphertext(baseDoc, headDoc); len(paths) > 0 {
@@ -775,6 +779,29 @@ func sopsChanged(base, head map[manifest.NamedResource][]map[string]any) []api.W
 		})
 	}
 	return out
+}
+
+// decodeCiphertextBinaryData replaces each binaryData value of doc that is
+// base64-wrapped SOPS ciphertext (a chart's b64enc of an encrypted value) with
+// its decoded text, so changedCiphertext sees the ciphertext binaryDataSummary
+// hides. It replaces the binaryData map rather than writing into it, as doc
+// shares it with the rendered document.
+func decodeCiphertextBinaryData(doc map[string]any) {
+	binaryData, ok := doc["binaryData"].(map[string]any)
+	if !ok {
+		return
+	}
+	decoded := maps.Clone(binaryData)
+	for key, v := range binaryData {
+		s, ok := v.(string)
+		if !ok || strings.Contains(s, sopsCiphertextPrefix) {
+			continue
+		}
+		if b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s)); err == nil && sopsCiphertext.Match(b) {
+			decoded[key] = string(b)
+		}
+	}
+	doc["binaryData"] = decoded
 }
 
 // changedCiphertext returns the path of each string leaf at which a and b

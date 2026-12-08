@@ -601,6 +601,53 @@ func TestPairChanges_SOPSReencryption(t *testing.T) {
 	}
 }
 
+// A chart that b64encs an encrypted value into binaryData: the diff can't show
+// the ciphertext changing, so the caution must name it, while a change to the
+// text around unchanged ciphertext shows in the diff and raises none.
+func TestSOPSReencryption_WrappedBinaryData(t *testing.T) {
+	t.Parallel()
+	parent := manifest.NamedResource{Kind: "Kustomization", Namespace: "apps", Name: "app"}
+	side := func(blob string) map[manifest.NamedResource][]map[string]any {
+		return map[manifest.NamedResource][]map[string]any{parent: {res("ConfigMap", "apps", "cfg", map[string]any{
+			"binaryData": map[string]any{
+				"blob":  base64.StdEncoding.EncodeToString([]byte(blob)),
+				"plain": base64.StdEncoding.EncodeToString([]byte("unchanged")),
+			},
+		})}}
+	}
+	a, b := "greeting="+sopsValue("a", "str")+"\n", "greeting="+sopsValue("b", "str")+"\n"
+	around := "greeting=" + sopsValue("a", "str") + "\nport=9090\n"
+	caution := api.Warning{
+		Level: api.LevelCaution, Rule: "sops-changed", Resource: "ConfigMap apps/cfg",
+		Detail: "SOPS-encrypted binaryData.blob changed; konflate can't decrypt it, so an edit and a re-encryption look the same",
+	}
+	cases := []struct {
+		name        string
+		base, head  string
+		wantChanged bool
+		want        []api.Warning
+	}{
+		{"re-encrypted", a, b, false, []api.Warning{caution}},
+		{"text around unchanged ciphertext changed", a, around, true, nil},
+		{"identical", a, a, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base, head := side(tc.base), side(tc.head)
+			if changed := len(pairChanges(base, head)) > 0; changed != tc.wantChanged {
+				t.Errorf("pairChanges reports a change = %v, want %v", changed, tc.wantChanged)
+			}
+			if got := sopsChanged(base, head); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("sopsChanged() = %+v, want %+v", got, tc.want)
+			}
+			if !reflect.DeepEqual(base, side(tc.base)) || !reflect.DeepEqual(head, side(tc.head)) {
+				t.Error("inputs were mutated")
+			}
+		})
+	}
+}
+
 // fullyEncrypted is a ConfigMap that SOPS encrypted without an
 // encrypted_regex, identity fields included. idSeed stands in for the
 // encryption of its identity fields, valueSeed for that of its one value.
