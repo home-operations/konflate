@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/gofrs/flock"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/home-operations/konflate/internal/api"
@@ -100,12 +101,15 @@ type Server struct {
 	avatarKey   []byte             // HMAC key for signing the same-origin /api/avatar proxy URLs
 	mergeTmpl   *template.Template // renders the "copy to merge" command; nil disables it
 	commentTmpl *template.Template // renders a custom PR-comment body; nil uses the default summary
+	// stateLock is the state dir's lock (see persist.Lock), held while the
+	// process lives; keeping it referenced keeps its file, and the lock, open.
+	stateLock *flock.Flock
 }
 
 // New assembles a Server. ui is the embedded UI filesystem (rooted at the
 // directory holding index.html). The queue is created in Run, bound to the run
-// context.
-func New(cfg *config.Config, prov provider.Provider, eng Engine, ui fs.FS, log *slog.Logger) *Server {
+// context. It fails only when another konflate process holds the state dir.
+func New(cfg *config.Config, prov provider.Provider, eng Engine, ui fs.FS, log *slog.Logger) (*Server, error) {
 	avatarKey := make([]byte, 32)
 	_, _ = rand.Read(avatarKey) // crypto/rand; signs the same-origin avatar-proxy URLs
 
@@ -140,15 +144,26 @@ func New(cfg *config.Config, prov provider.Provider, eng Engine, ui fs.FS, log *
 	// Durability: persist rendered diffs under the (operator-persisted) cache
 	// volume so the store — open PRs and the recently-merged shelf alike —
 	// survives a restart, and reload them now. Best-effort: if the state dir
-	// can't be created, log and run in-memory only (the prior behaviour).
-	if p, err := persist.New(cfg.StateDir, log); err != nil {
+	// can't be created, log and run in-memory only. A state dir another
+	// konflate process holds is a startup error instead: running beside it,
+	// even in memory, would still double every forge write-back.
+	lock, err := persist.Lock(cfg.StateDir)
+	switch {
+	case errors.Is(err, persist.ErrStateDirInUse):
+		return nil, fmt.Errorf("server: %w", err)
+	case err != nil:
 		log.Warn("diff persistence disabled", "dir", cfg.StateDir, "error", err)
-	} else {
-		s.store.loadFrom(p, log)
-		s.dropFilteredOnLoad()
+	default:
+		s.stateLock = lock
+		if p, err := persist.New(cfg.StateDir, log); err != nil {
+			log.Warn("diff persistence disabled", "dir", cfg.StateDir, "error", err)
+		} else {
+			s.store.loadFrom(p, log)
+			s.dropFilteredOnLoad()
+		}
 	}
 
-	return s
+	return s, nil
 }
 
 // renderFunc is the diff producer wired into the queue: the engine's Diff, plus —
