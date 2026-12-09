@@ -134,8 +134,9 @@ func TestStore_InterruptedRenders(t *testing.T) {
 			pr: a, wantInterrupted: 1, wantSweeping: true, wantMark: true,
 		},
 		{"a graceful shutdown with no streak leaves nothing", func(r *restarts) { r.s.startRender(a); r.s.finishRender(a, true); r.restart() }, a, 0, false, false},
-		// The queue fails the head without rendering it, so it takes no token.
-		{"the limit", exits(a, renderInterruptedMax), a, renderInterruptedMax, false, true},
+		// The queue fails the head without rendering it, but its run still takes
+		// the token: a forced re-render or a newer head can render in it.
+		{"the limit", exits(a, renderInterruptedMax), a, renderInterruptedMax, true, true},
 		{"a new head of an interrupted PR is sweeping", exits(a, renderInterruptedMax), b, 0, true, true},
 		{"a new head starts its own streak", func(r *restarts) { exits(a, 2)(r); exits(b, 1)(r) }, b, 1, true, true},
 		{

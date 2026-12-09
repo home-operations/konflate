@@ -176,6 +176,7 @@ func (q *queue) run(pr api.PR) {
 		var res api.DiffResult
 		var err error
 		start := time.Now()
+		rendered := false
 		if n, _ := q.store.interruptions(pr); n >= renderInterruptedMax {
 			// Goes through the ordinary failure path below: an earlier diff is
 			// kept, otherwise the error is reported.
@@ -186,9 +187,11 @@ func (q *queue) run(pr api.PR) {
 			q.emit(pr.Number, api.JobRunning, "")
 			q.log.Debug("rendering diff", "pr", pr.Number, "head", pr.HeadSHA)
 
+			// The render stays marked running until its outcome is stored below:
+			// storing a large result allocates too, and an exit there counts.
 			q.store.startRender(pr)
+			rendered = true
 			res, err = q.renderWithRecover(pr)
-			q.store.finishRender(pr, errors.Is(err, context.Canceled))
 			q.metrics.diffDuration.Observe(time.Since(start).Seconds())
 		}
 
@@ -209,6 +212,7 @@ func (q *queue) run(pr api.PR) {
 			// pending render whose context is just as dead.
 			q.metrics.diffTotal.WithLabelValues("canceled").Inc()
 			q.log.Debug("diff render canceled (shutting down)", "pr", pr.Number)
+			q.store.finishRender(pr, true)
 			q.clear(pr.Number)
 			return
 		case err != nil:
@@ -253,6 +257,9 @@ func (q *queue) run(pr api.PR) {
 			if q.report != nil {
 				q.report(pr, api.JobReady, sig, "")
 			}
+		}
+		if rendered {
+			q.store.finishRender(pr, false)
 		}
 
 		q.mu.Lock()

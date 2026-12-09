@@ -634,17 +634,19 @@ const renderInterruptedMax = 3
 
 // sweeping classifies pr's next render. A PR one of whose renders a process
 // exit cut short is sweeping, so its retry, or a new head of it, doesn't
-// overlap another sweeping render; a head at renderInterruptedMax is failed by
-// the queue without rendering, so it needs no token. Otherwise the render is
-// classified by how many parents its last stored one rendered
-// (DiffResult.RenderedParents). A PR with no stored result (never rendered, or
-// never successfully) reads as routine: its cost is unknown until rendered
-// once. Results and the render ledger are persisted and restored at startup,
-// so the classification survives a restart — including one where the previous
-// batch of sweeping renders OOMed the process. Matches the queue's sweepFunc.
+// overlap another sweeping render. That includes a head at
+// renderInterruptedMax, which the queue fails without rendering: the run is
+// classified once, and a forced re-render or a newer head coalesced into it
+// can still render in it. Otherwise the render is classified by how many
+// parents its last stored one rendered (DiffResult.RenderedParents). A PR with
+// no stored result (never rendered, or never successfully) reads as routine:
+// its cost is unknown until rendered once. Results and the render ledger are
+// persisted and restored at startup, so the classification survives a restart
+// — including one where the previous batch of sweeping renders OOMed the
+// process. Matches the queue's sweepFunc.
 func (s *store) sweeping(pr api.PR) bool {
 	if n, otherHead := s.interruptions(pr); otherHead || n > 0 {
-		return otherHead || n < renderInterruptedMax
+		return true
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()

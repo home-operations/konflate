@@ -298,9 +298,14 @@ func TestQueue_InterruptedRenders(t *testing.T) {
 				return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
 			}
 			var reported []api.JobStatus
+			runningAtReport := false
 			report := func(_ api.PR, s api.JobStatus, _ *api.Signals, _ string) {
+				st.rendersMu.Lock()
+				running := st.renders[1].Running
+				st.rendersMu.Unlock()
 				mu.Lock()
 				reported = append(reported, s)
+				runningAtReport = running
 				mu.Unlock()
 			}
 			pr := api.PR{Number: 1, HeadSHA: "b"}
@@ -324,6 +329,11 @@ func TestQueue_InterruptedRenders(t *testing.T) {
 			}
 			if got := len(reported) == 1 && reported[0] == tc.wantStatus; got != tc.wantReport {
 				t.Errorf("reported %v, want a %s report: %v", reported, tc.wantStatus, tc.wantReport)
+			}
+			// The outcome is stored before it is reported; an exit before then
+			// must still count, so the render is still marked running.
+			if len(reported) > 0 && runningAtReport != (tc.wantRenders > 0) {
+				t.Errorf("marked running when reported = %v, want %v", runningAtReport, tc.wantRenders > 0)
 			}
 			if tc.interrupted >= renderInterruptedMax && !strings.Contains(env.Error+env.RefreshError, "stopped rendering") {
 				t.Errorf("error %q / refresh error %q should say konflate stopped rendering the head", env.Error, env.RefreshError)
@@ -378,6 +388,36 @@ func TestQueue_CancelledRenderKeepsStreak(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestQueue_StoppedHeadRunHoldsToken verifies a run that starts on a stopped
+// head holds the sweep token although that head never renders: a newer head
+// coalesced into the run renders in it, and must not overlap another sweeping
+// render.
+func TestQueue_StoppedHeadRunHoldsToken(t *testing.T) {
+	t.Parallel()
+	st := newStore()
+	var q *queue
+	tokenHeld := make(chan bool, 1)
+	diff := func(_ context.Context, pr api.PR) (api.DiffResult, error) {
+		tokenHeld <- len(q.sweepToken) == 1
+		return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
+	}
+	// The stopped head's failure is reported while its run is in flight, so a
+	// push arriving then coalesces into the run.
+	report := func(pr api.PR, s api.JobStatus, _ *api.Signals, _ string) {
+		if s == api.JobError {
+			q.enqueue(api.PR{Number: pr.Number, HeadSHA: "b"})
+		}
+	}
+	st.upsertPR(api.PR{Number: 1, HeadSHA: "a"}, false)
+	st.renders[1] = persist.RenderMark{HeadSHA: "a", Interrupted: renderInterruptedMax}
+	q = newQueue(context.Background(), diff, st, nil, nil, newMetrics(), discardLog(), 2, st.sweeping, report)
+	q.enqueue(api.PR{Number: 1, HeadSHA: "a"})
+	if held := <-tokenHeld; !held {
+		t.Error("the newer head rendered without the sweep token")
+	}
+	q.wait()
 }
 
 // TestQueue_SerializesSweepingRenders verifies the sweep token: renders
