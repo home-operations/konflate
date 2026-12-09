@@ -802,7 +802,7 @@
       "type": "integer"
     },
     "resources": {
-      "description": "Pod resource requests/limits. The memory limit is the hard ceiling: it drives GOMEMLIMIT (90%) so the GC reclaims before the kernel OOM-kills a runaway render. Default bounds memory out of the box; raise it for very large clusters.",
+      "description": "Pod resource requests/limits. The memory limit is the hard ceiling: it drives GOMEMLIMIT (90%) so the GC reclaims before the kernel OOM-kills a runaway render. Render memory grows with how many HelmReleases and Kustomizations a PR re-renders: 1Gi fits bursts of PRs that each touch a few apps, but a PR that re-renders most of a large repo (a Flux operator bump, an edit to every app's Kustomization) can need more than that on its own. On a repo of about 180 apps such a PR needs 2Gi.",
       "properties": {
         "limits": {
           "properties": {
