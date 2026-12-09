@@ -81,6 +81,11 @@ func TestDiffTrees(t *testing.T) {
 				"  resources:\n    requests:\n      storage: 1Gi\n")
 		}
 	}
+	// encryptGreeting stands in for a SOPS-encrypted greeting: a re-encryption
+	// keeps the plaintext and changes the iv.
+	encryptGreeting := func(t *testing.T, tree, iv string) {
+		edit(t, tree, "apps/helmrelease.yaml", "greeting: hi", "greeting: ENC[AES256_GCM,data:aGk=,iv:"+iv+",tag:dGFn,type:str]")
+	}
 	// A PR that drops extra's dependsOn on apps and edits extra: flate renders
 	// the unchanged apps on the dependsOn side only, as a prerequisite.
 	extraOnly := []string{
@@ -116,6 +121,33 @@ func TestDiffTrees(t *testing.T) {
 				"changed ConfigMap default/demo-output < HelmRelease default/demo",
 				"changed HelmRelease default/demo < Kustomization flux-system/apps",
 			},
+		},
+		{
+			// A re-encryption reads as no change, and the HelmRelease and the chart
+			// output that interpolates its value each raise sops-changed.
+			name: "sops-reencrypt",
+			prepare: func(t *testing.T, base, head string) {
+				encryptGreeting(t, base, "aXYx")
+				encryptGreeting(t, head, "aXYy")
+			},
+			warnings: []string{"sops-changed ConfigMap default/demo-output", "sops-changed HelmRelease default/demo"},
+		},
+		{
+			// The same re-encryption under a KS the PR suspends: its output is
+			// withheld, and no sops-changed names anything in it. The changed
+			// HelmRelease default/demo renders on base, so it counts as withheld
+			// too.
+			name: "sops-suspend-head",
+			prepare: func(t *testing.T, base, head string) {
+				dropExtraDependsOn(t, base)
+				dropExtraDependsOn(t, head)
+				encryptGreeting(t, base, "aXYx")
+				encryptGreeting(t, head, "aXYy")
+				edit(t, head, "root/cluster.yaml", "  path: ./apps\n", "  path: ./apps\n  suspend: true\n")
+			},
+			changes:  []string{"changed Kustomization flux-system/apps < " + entryParent},
+			withheld: 2,
+			warnings: []string{"diff-withheld Kustomization flux-system/apps", "suspends Kustomization flux-system/apps"},
 		},
 		{
 			// The failed KS's own output, its blocked dependent's and its child
