@@ -900,8 +900,12 @@ func renderFailures(base, head map[manifest.NamedResource]orchestrator.StatusInf
 	return out
 }
 
+// parentLabel labels a producing parent "Kind namespace/name". flate's internal
+// entry Kustomization, the cluster path itself, carries a placeholder
+// namespace ("\x00"); NamespacedName leaves it out, so it reads as
+// "Kustomization <cluster path>".
 func parentLabel(nr manifest.NamedResource) string {
-	return nr.Kind + " " + nsName(nr.Namespace, nr.Name)
+	return nr.Kind + " " + nr.NamespacedName()
 }
 
 func resourceLabel(c diff.Change) string {

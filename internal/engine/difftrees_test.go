@@ -53,10 +53,9 @@ func write(t *testing.T, tree, path, content string) {
 	}
 }
 
-// entryParent labels the batch of flate's internal entry Kustomization (the
-// cluster path, root): flate gives it the namespace "\x00", which parentLabel
-// keeps verbatim.
-const entryParent = "Kustomization \x00/root"
+// entryParent labels the batch of flate's internal entry Kustomization: the
+// cluster path, root, without the placeholder namespace flate gives it.
+const entryParent = "Kustomization root"
 
 // TestDiffTrees drives the real render path (flate RenderTrees, the paired
 // selection, withholding, pairing, diff.Render and the engine cautions)

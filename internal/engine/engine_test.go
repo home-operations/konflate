@@ -116,6 +116,33 @@ func TestClusterIDs(t *testing.T) {
 	}
 }
 
+func TestParentLabel(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		nr   manifest.NamedResource
+		want string
+	}{
+		{"a namespaced parent", manifest.NamedResource{Kind: "HelmRelease", Namespace: "default", Name: "demo"}, "HelmRelease default/demo"},
+		{"a cluster-scoped parent", manifest.NamedResource{Kind: "ResourceSet", Name: "apps"}, "ResourceSet apps"},
+		{
+			// The internal entry is named by its cluster path; its placeholder
+			// namespace must not reach a label.
+			name: "flate's internal entry Kustomization",
+			nr:   manifest.NamedResource{Group: manifest.FluxKustomizeDomain, Kind: manifest.KindKustomization, Namespace: "\x00", Name: "kubernetes/flux/cluster"},
+			want: "Kustomization kubernetes/flux/cluster",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := parentLabel(tc.nr); got != tc.want {
+				t.Errorf("parentLabel = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPairChanges(t *testing.T) {
 	t.Parallel()
 	parent := manifest.NamedResource{Kind: "HelmRelease", Namespace: "apps", Name: "app"}
