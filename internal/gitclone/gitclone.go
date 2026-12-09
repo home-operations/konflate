@@ -238,7 +238,8 @@ func (m *Mirror) Trees(ctx context.Context, headRef, baseRef string) (_ *Result,
 // containers that both run as PID 1, must never share a root. The lock is
 // held until the process exits, so a restarted process usually gets the same
 // root, and the same paths, back; whatever an earlier holder left there is
-// removed first. Caller holds mu.
+// removed first. It takes no context: it only tries the locks, so it never
+// waits on another process. Caller holds mu.
 func (m *Mirror) claimWorkRoot() error {
 	if m.workRoot != "" {
 		return nil
@@ -274,7 +275,8 @@ func (m *Mirror) claimWorkRoot() error {
 // takeSlot holds the lowest free slot whose directory it can clear, and
 // returns it with a fresh, empty directory. A slot holding a leftover this
 // process can't delete stays held, so later diffs skip it instead of failing
-// on it. Caller holds mu.
+// on it. It takes no context: it never waits for a slot, as acquireSlot adds
+// one when all are held. Caller holds mu.
 func (m *Mirror) takeSlot() (int, string, error) {
 	for {
 		slot := m.acquireSlot()

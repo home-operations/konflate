@@ -232,7 +232,8 @@ func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, er
 // renderStoreIndexLimit (see discardOversizedStore). While any render, in this
 // process or another sharing the cache dir, holds the store it does nothing;
 // the last render to release the store trims it. The discarded store is
-// deleted in the background.
+// deleted in the background. It takes no context, as it is the render's
+// cleanup: it runs after a cancelled or timed-out render too.
 func (e *flateEngine) trimRenderCache() {
 	trash, indexBytes, err := discardOversizedStore(e.cacheDir, renderStoreIndexLimit)
 	switch {

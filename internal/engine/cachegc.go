@@ -70,7 +70,8 @@ const discardedStorePrefix = "oci-discarded-"
 // exceeds renderStoreIndexLimit, and deletes stores discarded earlier that are
 // still there (see discardedStores). Deletion runs in the background. Call it
 // before this process renders; flateEngine trims between renders itself. An
-// empty cacheDir is a no-op.
+// empty cacheDir is a no-op. It takes no context: nothing in it waits, and a
+// deletion the process exits before finishing is picked up at the next start.
 func PruneRenderCache(cacheDir string, log *slog.Logger) {
 	if cacheDir == "" {
 		return
@@ -99,7 +100,8 @@ func PruneRenderCache(cacheDir string, log *slog.Logger) {
 // discardedStores lists the directories discarded stores were moved into
 // that are still in cacheDir. It lists them under flate's store lock and
 // returns none while the lock is held: the process holding it may have
-// created its directory but not yet moved the store into it.
+// created its directory but not yet moved the store into it. As it never
+// waits for the lock, it takes no context.
 func discardedStores(cacheDir string) ([]string, error) {
 	lock := flock.New(filepath.Join(cacheDir, "oci.lock"), flock.SetPermissions(0o600))
 	locked, err := lock.TryLock()
@@ -135,7 +137,9 @@ func discardedStores(cacheDir string) ([]string, error) {
 // does, and keeps the store when the lock is held: flate holds that lock for as
 // long as any render, in this process or another sharing cacheDir, has the
 // store open. A store that is a symlink is kept and reported as an error, as
-// moving the link would leave its target behind.
+// moving the link would leave its target behind. It takes no context: it never
+// waits for the lock, and it runs as cleanup, which has to happen after a
+// cancelled render too.
 func discardOversizedStore(cacheDir string, limit int64) (string, int64, error) {
 	if cacheDir == "" {
 		return "", 0, nil
@@ -180,7 +184,10 @@ func indexSize(info fs.FileInfo) int64 {
 	return info.Size()
 }
 
-// removeDiscardedStore deletes a store discardOversizedStore moved aside.
+// removeDiscardedStore deletes a store discardOversizedStore moved aside. It
+// takes no context: os.RemoveAll can't be cut short, and a deletion the
+// process exits before finishing is picked up by PruneRenderCache at the next
+// start.
 func removeDiscardedStore(dir string, log *slog.Logger) {
 	if err := os.RemoveAll(dir); err != nil {
 		log.Warn("deleting discarded flate cache failed", "dir", dir, "error", err)
