@@ -95,6 +95,9 @@ func run() error {
 	// Removes the cache layouts earlier flate versions left on the cache
 	// volume. In the background: the trees can be large.
 	go engine.RemoveLegacyCacheLayout(cfg.CacheDir, logger)
+	// Discards an oversized flate store before the first render opens it, so
+	// a cache volume an earlier konflate filled doesn't slow every render.
+	engine.PruneRenderCache(cfg.CacheDir, logger)
 
 	return srv.Run(ctx)
 }

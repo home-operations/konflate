@@ -15,11 +15,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/home-operations/flate/pkg/manifest"
@@ -71,6 +73,11 @@ type flateEngine struct {
 	// restrictEgress turns on flate's SSRF egress guard for source fetches (see
 	// config.EgressRestricted): on by default while rendering untrusted fork PRs.
 	restrictEgress bool
+
+	// trimFailed records that the last attempt to discard flate's store
+	// failed, so a failure that repeats on every render (a store that is a
+	// mount point or a symlink) is logged once rather than per render.
+	trimFailed atomic.Bool
 }
 
 // New builds the production Engine from config. gitToken authenticates the
@@ -172,9 +179,12 @@ func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr
 		return api.DiffResult{}, fmt.Errorf("engine: render PR #%d: %w", pr.Number, err)
 	}
 	// The run lends its documents and objects until Close, so it stays open
-	// until the diff below has copied everything it keeps.
+	// until the diff below has copied everything it keeps. Closing it also
+	// releases flate's store, which is when it can be trimmed.
 	defer func() {
-		if closeErr := run.Close(); closeErr != nil {
+		closeErr := run.Close()
+		e.trimRenderCache()
+		if closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("engine: close the render of PR #%d: %w", pr.Number, closeErr))
 		}
 	}()
@@ -232,6 +242,29 @@ func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr
 		danglingDependsOn(removedParents(base, head, withheld), dependsOnGraph(fluxObjects(head.objects))),
 		staleValues(base.warnings, head.warnings))
 	return result, nil
+}
+
+// trimRenderCache discards flate's on-disk store once its index outgrows
+// renderStoreIndexLimit (see discardOversizedStore). While any render, in this
+// process or another sharing the cache dir, holds the store it does nothing;
+// the last render to release the store trims it. The discarded store is
+// deleted in the background. It takes no context, as it is the render's
+// cleanup: it runs after a cancelled or timed-out render too.
+func (e *flateEngine) trimRenderCache() {
+	trash, indexBytes, err := discardOversizedStore(e.cacheDir, renderStoreIndexLimit)
+	switch {
+	case err != nil:
+		if e.trimFailed.CompareAndSwap(false, true) {
+			slog.Warn("discarding flate's oversized cache failed; repeats are not logged until it succeeds",
+				"dir", e.cacheDir, "index_bytes", indexBytes, "error", err)
+		}
+	case trash != "":
+		e.trimFailed.Store(false)
+		slog.Info("discarded flate cache", "dir", e.cacheDir, "index_bytes", indexBytes, "limit_bytes", renderStoreIndexLimit)
+		go removeDiscardedStore(trash, slog.Default())
+	default:
+		slog.Debug("flate cache index", "dir", e.cacheDir, "index_bytes", indexBytes, "limit_bytes", renderStoreIndexLimit)
+	}
 }
 
 // renderUsable reports whether a RenderTrees outcome yields a diff worth
@@ -359,9 +392,10 @@ func collectSide(runs []orchestrator.Rendered, which manifest.TreeSide) side {
 // OCI layers, git sources, persisted renders) on the operator-mounted volume
 // so it survives restarts. flate opens the cache per RenderTrees call and
 // concurrent diffs share one open owner, so the head render reuses what the
-// base render fetched and a second PR reuses what the first did; it stays
-// closed between diffs, which is when an operator's `flate cache gc` can take
-// the store's exclusive lock.
+// base render fetched and a second PR reuses what the first did. It stays
+// closed between diffs, which is when trimRenderCache can discard it. Part of
+// the store is keyed on the tree paths, which is why the mirror reuses a fixed
+// set of work directories.
 func (e *flateEngine) renderCfg() orchestrator.Config {
 	return orchestrator.Config{
 		CacheDir:          e.cacheDir,

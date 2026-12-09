@@ -31,6 +31,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
+	"github.com/gofrs/flock"
 )
 
 // ErrHeadRefGone reports that the PR's head ref no longer exists on the remote —
@@ -49,7 +50,8 @@ var ErrHeadRefGone = errors.New("gitclone: head ref no longer exists on remote")
 const localHeadRef = "refs/konflate/pull-head"
 
 // Result holds the two extracted working trees plus a cleanup func that
-// removes them. Callers must call Cleanup.
+// removes them and frees their work directory for reuse. Callers must call
+// Cleanup once they are done with the trees; a repeat call is a no-op.
 type Result struct {
 	BaseDir string // merge-base(head, base) tree
 	HeadDir string // head tree
@@ -61,7 +63,7 @@ type Result struct {
 // needs. It is safe for concurrent use.
 type Mirror struct {
 	bareDir  string // persistent bare repo (under the cache dir)
-	workRoot string // parent for the ephemeral per-diff working trees
+	cloneDir string // parent of the work roots (see claimWorkRoot)
 	url      string
 	token    TokenFunc // forge credential for clone/fetch, resolved per fetch (nil ⇒ anonymous)
 
@@ -80,7 +82,28 @@ type Mirror struct {
 	// flate render runs after Trees returns, outside the lock, so renders still
 	// overlap there — only the (cheap, local) git phase is serialized.
 	mu sync.Mutex
+
+	// workRoot is this process's directory for per-diff trees, and workLock
+	// the lock that keeps other processes out of it. Both are set on first
+	// use under mu (see claimWorkRoot). Nothing reads workLock: holding the
+	// reference keeps its file, and so the lock, open for the life of the
+	// process.
+	workRoot string
+	workLock *flock.Flock
+
+	// slotMu guards slots, which marks the per-diff work directories
+	// (workRoot/slot-<i>) that are in use. Each diff takes the lowest free
+	// slot, so the trees land at the same absolute paths render after render.
+	// flate keys part of its persistent cache on the tree path: a fresh path
+	// per diff adds hundreds of index entries per render that are never
+	// reused, and every later render pays for them. A separate mutex keeps
+	// Cleanup from waiting behind another render's fetch under mu.
+	slotMu sync.Mutex
+	slots  []bool
 }
+
+// maxWorkRoots bounds how many processes can share one clone dir.
+const maxWorkRoots = 64
 
 // TokenFunc yields the forge credential for git-over-HTTPS — the password paired
 // with the x-access-token username — resolved afresh before each fetch so a
@@ -96,7 +119,7 @@ type TokenFunc func(ctx context.Context) (string, error)
 func NewMirror(cacheDir, cloneDir, cloneURL string, token TokenFunc, fetchTimeout time.Duration) *Mirror {
 	return &Mirror{
 		bareDir:      filepath.Join(cacheDir, "git", "mirror.git"),
-		workRoot:     cloneDir,
+		cloneDir:     cloneDir,
 		url:          cloneURL,
 		token:        token,
 		fetchTimeout: fetchTimeout,
@@ -123,11 +146,12 @@ func (m *Mirror) authFor(ctx context.Context) (*githttp.BasicAuth, error) {
 }
 
 // Trees fetches the PR head and base into the mirror, computes the merge-base of
-// the two (GitHub-style), and extracts the head and merge-base trees to a fresh
-// working directory. headRef is a full server-side ref — the forge's pull head
-// ref (refs/pull/N/head), which the base repo publishes for fork and same-repo
-// PRs alike — and baseRef is the target branch name. Callers must call
-// Result.Cleanup.
+// the two (GitHub-style), and extracts the head and merge-base trees into a
+// work directory that no other live Result holds; a released directory is
+// reused by a later call (see Mirror.slots). headRef is a full server-side ref —
+// the forge's pull head ref (refs/pull/N/head), which the base repo publishes
+// for fork and same-repo PRs alike — and baseRef is the target branch name.
+// Callers must call Result.Cleanup; a repeat call is a no-op.
 func (m *Mirror) Trees(ctx context.Context, headRef, baseRef string) (_ *Result, err error) {
 	// Bound the fetch on its own so a slow or hung fetch holding the lock can't
 	// block every other render for the full caller deadline.
@@ -155,19 +179,31 @@ func (m *Mirror) Trees(ctx context.Context, headRef, baseRef string) (_ *Result,
 		return nil, err
 	}
 
-	// The ephemeral work dir is created under the lock too: it's a couple of
-	// syscalls (no mirror I/O, so the extra hold is negligible), and creating it
-	// only after a successful fetch avoids orphaning a temp dir on a failed one.
-	if err := os.MkdirAll(m.workRoot, 0o755); err != nil {
-		return nil, fmt.Errorf("gitclone: clone dir: %w", err)
+	// The work dir is prepared under the lock too: it's a few syscalls (no
+	// mirror I/O, so the extra hold is negligible), and taking a slot only after a
+	// successful fetch means a failed fetch never holds one.
+	if err := m.claimWorkRoot(); err != nil {
+		return nil, err
 	}
-	root, err := os.MkdirTemp(m.workRoot, "diff-")
+	slot, root, err := m.takeSlot()
 	if err != nil {
-		return nil, fmt.Errorf("gitclone: work dir: %w", err)
+		return nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(root) }
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			if err := os.RemoveAll(root); err != nil {
+				// Keep the slot held so no later diff lands on what is left.
+				slog.Default().Warn("removing a work dir failed; not reusing it", "dir", root, "error", err)
+				return
+			}
+			m.releaseSlot(slot)
+		})
+	}
+	// A flag rather than err, so a panic during extraction also frees the slot.
+	done := false
 	defer func() {
-		if err != nil {
+		if !done {
 			cleanup()
 		}
 	}()
@@ -186,13 +222,103 @@ func (m *Mirror) Trees(ctx context.Context, headRef, baseRef string) (_ *Result,
 		HeadDir: filepath.Join(root, "head"),
 		Cleanup: cleanup,
 	}
-	if err = extractTree(mergeBase, res.BaseDir); err != nil {
+	if err = extract(mergeBase, res.BaseDir); err != nil {
 		return nil, fmt.Errorf("gitclone: extract merge-base: %w", err)
 	}
-	if err = extractTree(head, res.HeadDir); err != nil {
+	if err = extract(head, res.HeadDir); err != nil {
 		return nil, fmt.Errorf("gitclone: extract head: %w", err)
 	}
+	done = true
 	return res, nil
+}
+
+// claimWorkRoot picks this process's work root on first use: the first
+// <cloneDir>/work-<i> whose lock file it can lock. Work dirs are reused by
+// path (see Mirror.slots), so two processes sharing cloneDir, including two
+// containers that both run as PID 1, must never share a root. The lock is
+// held until the process exits, so a restarted process usually gets the same
+// root, and the same paths, back; whatever an earlier holder left there is
+// removed first. It takes no context: it only tries the locks, so it never
+// waits on another process. Caller holds mu.
+func (m *Mirror) claimWorkRoot() error {
+	if m.workRoot != "" {
+		return nil
+	}
+	if err := os.MkdirAll(m.cloneDir, 0o755); err != nil {
+		return fmt.Errorf("gitclone: clone dir: %w", err)
+	}
+	var lockErr error
+	for i := range maxWorkRoots {
+		root := filepath.Join(m.cloneDir, fmt.Sprintf("work-%d", i))
+		lock := flock.New(root + ".lock")
+		locked, err := lock.TryLock()
+		if err != nil {
+			lockErr = err
+			continue
+		}
+		if !locked {
+			continue // another process's root
+		}
+		if err := os.RemoveAll(root); err != nil {
+			// takeSlot skips any slot it can't clear, so the root stays usable.
+			slog.Default().Warn("clearing leftover work dirs failed", "dir", root, "error", err)
+		}
+		m.workRoot, m.workLock = root, lock
+		return nil
+	}
+	if lockErr != nil {
+		return fmt.Errorf("gitclone: lock a work dir under %s: %w", m.cloneDir, lockErr)
+	}
+	return fmt.Errorf("gitclone: all %d work dirs under %s are in use by other processes", maxWorkRoots, m.cloneDir)
+}
+
+// takeSlot holds the lowest free slot whose directory it can clear, and
+// returns it with a fresh, empty directory. A slot holding a leftover this
+// process can't delete stays held, so later diffs skip it instead of failing
+// on it. It takes no context: it never waits for a slot, as acquireSlot adds
+// one when all are held. Caller holds mu.
+func (m *Mirror) takeSlot() (int, string, error) {
+	for {
+		slot := m.acquireSlot()
+		dir := filepath.Join(m.workRoot, fmt.Sprintf("slot-%d", slot))
+		err := os.RemoveAll(dir)
+		if err == nil {
+			// Owner-only, like the work root MkdirAll creates on first use: the
+			// trees can hold a private repository's files.
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				m.releaseSlot(slot)
+				return 0, "", fmt.Errorf("gitclone: work dir: %w", err)
+			}
+			return slot, dir, nil
+		}
+		if _, statErr := os.Lstat(dir); statErr != nil {
+			// Nothing left to skip past: the work root itself is unusable.
+			m.releaseSlot(slot)
+			return 0, "", fmt.Errorf("gitclone: clear work dir: %w", err)
+		}
+		slog.Default().Warn("clearing a work dir failed; skipping it", "dir", dir, "error", err)
+	}
+}
+
+// acquireSlot marks the lowest free work-directory slot as held and returns it.
+func (m *Mirror) acquireSlot() int {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	for i, held := range m.slots {
+		if !held {
+			m.slots[i] = true
+			return i
+		}
+	}
+	m.slots = append(m.slots, true)
+	return len(m.slots) - 1
+}
+
+// releaseSlot frees a slot taken by acquireSlot.
+func (m *Mirror) releaseSlot(i int) {
+	m.slotMu.Lock()
+	defer m.slotMu.Unlock()
+	m.slots[i] = false
 }
 
 // fetchScope derives the context that bounds a single fetch. With fetchTimeout
@@ -569,6 +695,9 @@ func resolveCommit(repo *git.Repository, ref string) (*object.Commit, error) {
 // isn't review-relevant — so oversized files are skipped. A var, not a const,
 // so tests can lower it.
 var maxFileBytes int64 = 10 << 20 // 10 MiB
+
+// extract is extractTree. A var so tests can make extraction fail.
+var extract = extractTree
 
 // extractTree writes every file in the commit's tree to dir. Two classes are
 // skipped: entries whose path escapes dir (a maliciously crafted repository —
