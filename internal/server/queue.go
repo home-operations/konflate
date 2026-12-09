@@ -146,7 +146,8 @@ func (q *queue) run(pr api.PR) {
 	// Classification happens once per run: a coalesced trailing re-render (the
 	// loop below) keeps whatever tokens were taken here, and a PR that turns
 	// sweeping mid-run is reclassified on its next enqueue. A brand-new PR's
-	// first render passes as routine — its cost is unknown until rendered once.
+	// first render passes as routine — its cost is unknown until rendered once —
+	// unless a process exit cut a render of it short (see store.sweeping).
 	if q.sweeping != nil && q.sweeping(pr) {
 		select {
 		case q.sweepToken <- struct{}{}:
@@ -172,13 +173,24 @@ func (q *queue) run(pr api.PR) {
 	defer func() { <-q.sem }()
 
 	for {
-		q.store.setStatus(pr, api.JobRunning)
-		q.emit(pr.Number, api.JobRunning, "")
-		q.log.Debug("rendering diff", "pr", pr.Number, "head", pr.HeadSHA)
-
+		var res api.DiffResult
+		var err error
 		start := time.Now()
-		res, err := q.renderWithRecover(pr)
-		q.metrics.diffDuration.Observe(time.Since(start).Seconds())
+		if n, _ := q.store.interruptions(pr); n >= renderInterruptedMax {
+			// Goes through the ordinary failure path below: an earlier diff is
+			// kept, otherwise the error is reported.
+			err = fmt.Errorf("stopped rendering %.12s after %d interrupted renders (likely out of memory); push a new commit to retry",
+				pr.HeadSHA, n)
+		} else {
+			q.store.setStatus(pr, api.JobRunning)
+			q.emit(pr.Number, api.JobRunning, "")
+			q.log.Debug("rendering diff", "pr", pr.Number, "head", pr.HeadSHA)
+
+			q.store.startRender(pr)
+			res, err = q.renderWithRecover(pr)
+			q.store.finishRender(pr, errors.Is(err, context.Canceled))
+			q.metrics.diffDuration.Observe(time.Since(start).Seconds())
+		}
 
 		switch {
 		case errors.Is(err, gitclone.ErrHeadRefGone):

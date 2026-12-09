@@ -1,6 +1,7 @@
 package server
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -66,6 +67,160 @@ func TestStore_PersistsAcrossRestart(t *testing.T) {
 	s2.remove(1)
 	if _, ok := open().get(1); ok {
 		t.Fatal("a removed PR must not reload after a restart")
+	}
+}
+
+// restarts drives one state dir through store restarts, the way the process
+// exiting and starting again does.
+type restarts struct {
+	t   *testing.T
+	dir string
+	s   *store
+}
+
+func newRestarts(t *testing.T) *restarts {
+	r := &restarts{t: t, dir: t.TempDir()}
+	r.restart()
+	return r
+}
+
+func (r *restarts) restart() {
+	p, err := persist.New(r.dir, discardLog())
+	if err != nil {
+		r.t.Fatalf("persist.New: %v", err)
+	}
+	r.s = newStore()
+	r.s.loadFrom(p, discardLog())
+}
+
+// exitMidRender starts pr's render and exits before it finishes.
+func (r *restarts) exitMidRender(pr api.PR) {
+	r.s.startRender(pr)
+	r.restart()
+}
+
+// TestStore_InterruptedRenders covers the render ledger across restarts: a
+// render still marked running when a new store loads the state dir was cut
+// short, and the PR's ledger entry decides how its next render runs.
+func TestStore_InterruptedRenders(t *testing.T) {
+	t.Parallel()
+	a, b := api.PR{Number: 1, HeadSHA: "a"}, api.PR{Number: 1, HeadSHA: "b"}
+	exits := func(pr api.PR, n int) func(*restarts) {
+		return func(r *restarts) {
+			for range n {
+				r.exitMidRender(pr)
+			}
+		}
+	}
+	cases := []struct {
+		name            string
+		history         func(r *restarts)
+		pr              api.PR
+		wantInterrupted int
+		wantSweeping    bool
+		wantMark        bool // the ledger still holds an entry for the PR
+	}{
+		{"never interrupted", func(*restarts) {}, a, 0, false, false},
+		{"one exit mid-render", exits(a, 1), a, 1, true, true},
+		{"a restart with no render running adds nothing", func(r *restarts) { exits(a, 1)(r); r.restart() }, a, 1, true, true},
+		{
+			name: "a graceful shutdown neither counts nor clears",
+			history: func(r *restarts) {
+				exits(a, 1)(r)
+				r.s.startRender(a)
+				r.s.finishRender(a, true)
+				r.restart()
+			},
+			pr: a, wantInterrupted: 1, wantSweeping: true, wantMark: true,
+		},
+		{"a graceful shutdown with no streak leaves nothing", func(r *restarts) { r.s.startRender(a); r.s.finishRender(a, true); r.restart() }, a, 0, false, false},
+		// The queue fails the head without rendering it, so it takes no token.
+		{"the limit", exits(a, renderInterruptedMax), a, renderInterruptedMax, false, true},
+		{"a new head of an interrupted PR is sweeping", exits(a, renderInterruptedMax), b, 0, true, true},
+		{"a new head starts its own streak", func(r *restarts) { exits(a, 2)(r); exits(b, 1)(r) }, b, 1, true, true},
+		{
+			name: "a finished render ends the streak",
+			history: func(r *restarts) {
+				exits(a, 1)(r)
+				r.s.startRender(a)
+				r.s.finishRender(a, false)
+				r.restart()
+			},
+			pr: a,
+		},
+		{
+			name:            "a forced re-render gives a stopped head one more try",
+			history:         func(r *restarts) { exits(a, renderInterruptedMax)(r); r.s.retryInterrupted(1) },
+			pr:              a,
+			wantInterrupted: renderInterruptedMax - 1, wantSweeping: true, wantMark: true,
+		},
+		{"a forced re-render leaves a head under the limit alone", func(r *restarts) { exits(a, 1)(r); r.s.retryInterrupted(1) }, a, 1, true, true},
+		{
+			name: "a merged PR drops its entry",
+			history: func(r *restarts) {
+				exits(a, 1)(r)
+				r.s.upsertPR(a, false)
+				r.s.markClosed(1, r.s.now())
+			},
+			pr: a,
+		},
+		{"a removed PR drops its entry", func(r *restarts) { exits(a, 1)(r); r.s.upsertPR(a, false); r.s.remove(1) }, a, 0, false, false},
+		{
+			// A PR merged mid-render whose process then exits keeps a streak
+			// on its closed job until pruning drops it.
+			name: "pruning a merged PR drops its entry",
+			history: func(r *restarts) {
+				r.s.upsertPR(a, false)
+				r.s.markClosed(1, r.s.now().Add(-time.Hour))
+				exits(a, 1)(r)
+				r.s.pruneClosed(r.s.now(), time.Minute, 0)
+			},
+			pr: a,
+		},
+		{
+			// Forgetting a PR mid-render must not hide that render's exit.
+			name: "a closed PR's running render still counts",
+			history: func(r *restarts) {
+				exits(a, 1)(r)
+				r.s.startRender(a)
+				r.s.forgetRenders(1)
+				r.restart()
+			},
+			pr: a, wantInterrupted: 1, wantSweeping: true, wantMark: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRestarts(t)
+			tc.history(r)
+			if got, _ := r.s.interruptions(tc.pr); got != tc.wantInterrupted {
+				t.Errorf("interruptions = %d, want %d", got, tc.wantInterrupted)
+			}
+			if got := r.s.sweeping(tc.pr); got != tc.wantSweeping {
+				t.Errorf("sweeping = %v, want %v", got, tc.wantSweeping)
+			}
+			r.s.rendersMu.Lock()
+			mark, ok := r.s.renders[tc.pr.Number]
+			r.s.rendersMu.Unlock()
+			if ok != tc.wantMark {
+				t.Errorf("ledger entry = %+v (present %v), want present %v", mark, ok, tc.wantMark)
+			}
+			if mark.Running {
+				t.Errorf("ledger entry %+v still running after the history ended", mark)
+			}
+			// The file always says what the store holds.
+			p, err := persist.New(r.dir, discardLog())
+			if err != nil {
+				t.Fatalf("persist.New: %v", err)
+			}
+			r.s.rendersMu.Lock()
+			held := maps.Clone(r.s.renders)
+			r.s.rendersMu.Unlock()
+			if onDisk := p.LoadRenders(); !maps.Equal(onDisk, held) {
+				t.Errorf("renders.json holds %+v, the store %+v", onDisk, held)
+			}
+		})
 	}
 }
 

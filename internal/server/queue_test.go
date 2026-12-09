@@ -10,6 +10,7 @@ import (
 
 	"github.com/home-operations/konflate/internal/api"
 	"github.com/home-operations/konflate/internal/gitclone"
+	"github.com/home-operations/konflate/internal/persist"
 )
 
 func waitTerminal(t *testing.T, st *store, number int) {
@@ -260,6 +261,123 @@ func TestQueue_RunsConcurrently(t *testing.T) {
 
 	waitTerminal(t, st, 1)
 	waitTerminal(t, st, 2)
+}
+
+// TestQueue_InterruptedRenders covers the render ledger from the queue's side:
+// a render is marked running while it runs and ends its head's streak, and a
+// head whose renders a process exit cut short too often fails without
+// rendering, keeping an earlier diff when there is one.
+func TestQueue_InterruptedRenders(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		interrupted int
+		earlier     bool // the PR has a diff from an earlier head
+		wantRenders int
+		wantStatus  api.JobStatus
+		wantReport  bool // a commit status is written: no diff was kept
+	}{
+		{"below the limit renders", renderInterruptedMax - 1, false, 1, api.JobReady, true},
+		{"at the limit fails without rendering", renderInterruptedMax, false, 0, api.JobError, true},
+		{"at the limit keeps an earlier diff", renderInterruptedMax, true, 0, api.JobReady, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := newStore()
+			var mu sync.Mutex
+			renders, markedRunning := 0, true
+			diff := func(_ context.Context, pr api.PR) (api.DiffResult, error) {
+				st.rendersMu.Lock()
+				running := st.renders[pr.Number].Running
+				st.rendersMu.Unlock()
+				mu.Lock()
+				renders++
+				markedRunning = markedRunning && running
+				mu.Unlock()
+				return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
+			}
+			var reported []api.JobStatus
+			report := func(_ api.PR, s api.JobStatus, _ *api.Signals, _ string) {
+				mu.Lock()
+				reported = append(reported, s)
+				mu.Unlock()
+			}
+			pr := api.PR{Number: 1, HeadSHA: "b"}
+			st.upsertPR(pr, false)
+			if tc.earlier {
+				st.setResult(1, api.DiffResult{PRNumber: 1, HeadSHA: "a"})
+			}
+			st.renders[1] = persist.RenderMark{HeadSHA: "b", Interrupted: tc.interrupted}
+			q := newQueue(context.Background(), diff, st, nil, nil, newMetrics(), discardLog(), 2, st.sweeping, report)
+			q.enqueue(pr)
+			q.wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+			env, _ := st.get(1)
+			if renders != tc.wantRenders || env.Status != tc.wantStatus {
+				t.Fatalf("renders = %d, status %s, want %d renders and %s", renders, env.Status, tc.wantRenders, tc.wantStatus)
+			}
+			if !markedRunning {
+				t.Error("a render ran without its ledger mark set to running")
+			}
+			if got := len(reported) == 1 && reported[0] == tc.wantStatus; got != tc.wantReport {
+				t.Errorf("reported %v, want a %s report: %v", reported, tc.wantStatus, tc.wantReport)
+			}
+			if tc.interrupted >= renderInterruptedMax && !strings.Contains(env.Error+env.RefreshError, "stopped rendering") {
+				t.Errorf("error %q / refresh error %q should say konflate stopped rendering the head", env.Error, env.RefreshError)
+			}
+			if n, _ := st.interruptions(pr); tc.wantRenders > 0 && n != 0 {
+				t.Errorf("a finished render must end the streak; interruptions = %d", n)
+			}
+		})
+	}
+}
+
+// TestQueue_CancelledRenderKeepsStreak verifies a render a shutdown cancels is
+// not an interruption: it neither adds to the head's streak nor clears it.
+func TestQueue_CancelledRenderKeepsStreak(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		interrupted int
+		wantMark    bool
+	}{
+		{"a head with a streak keeps it", 1, true},
+		{"a head without one leaves no mark", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan struct{})
+			diff := func(ctx context.Context, _ api.PR) (api.DiffResult, error) {
+				close(started)
+				<-ctx.Done()
+				return api.DiffResult{}, fmt.Errorf("engine: render: %w", ctx.Err())
+			}
+			st := newStore()
+			pr := api.PR{Number: 1, HeadSHA: "a"}
+			st.upsertPR(pr, false)
+			if tc.interrupted > 0 {
+				st.renders[1] = persist.RenderMark{HeadSHA: "a", Interrupted: tc.interrupted}
+			}
+			q := newQueue(ctx, diff, st, nil, nil, newMetrics(), discardLog(), 1, st.sweeping, nil)
+			q.enqueue(pr)
+			<-started
+			cancel()
+			q.wait()
+
+			st.rendersMu.Lock()
+			mark, ok := st.renders[1]
+			st.rendersMu.Unlock()
+			if ok != tc.wantMark || mark.Running || mark.Interrupted != tc.interrupted {
+				t.Errorf("ledger entry %+v (present %v), want present %v with %d interruptions, not running",
+					mark, ok, tc.wantMark, tc.interrupted)
+			}
+		})
+	}
 }
 
 // TestQueue_SerializesSweepingRenders verifies the sweep token: renders

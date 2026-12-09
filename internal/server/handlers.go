@@ -426,6 +426,11 @@ func (s *Server) refreshPR(ctx context.Context, number int, reason string, force
 		s.log.Debug("skipping render; head and base unchanged and already rendered", "pr", number, "reason", reason)
 		return nil
 	}
+	if force {
+		// A forced re-render also gives a head the queue stopped rendering
+		// after repeated interrupted renders one more try (see retryInterrupted).
+		s.store.retryInterrupted(number)
+	}
 	s.log.Info("queuing render", "pr", number, "reason", reason)
 	s.queue.enqueue(pr)
 	return nil
