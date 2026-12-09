@@ -109,8 +109,8 @@ func TestRender_NestingKeyHighlight(t *testing.T) {
 }
 
 // TestRender_DropsTypeOnlyNoOpChange verifies a "changed" pair whose two sides
-// marshal to identical YAML is dropped, not rendered as an empty panel. flate
-// flags changes by typed inequality (reflect.DeepEqual), so replicas typed int 3
+// marshal to identical YAML is dropped, not rendered as an empty panel. The
+// engine flags changes by typed inequality (reflect.DeepEqual), so replicas typed int 3
 // vs float64 3.0 arrives as "changed" yet marshals the same — it must not count
 // in the summary, the impact, or the tree, while a genuine change beside it
 // still renders.

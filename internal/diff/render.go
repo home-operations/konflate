@@ -55,15 +55,16 @@ func Render(in RenderInput) (api.DiffResult, error) {
 	}
 	hl := b.hl
 
-	// flate classifies a change by typed inequality (reflect.DeepEqual over the
-	// normalized values), so a difference that is only a type — e.g. replicas: 3
-	// (int) vs 3.0 (float64) — arrives as "changed" yet marshals to identical YAML
-	// through sigs.k8s.io/yaml (both via JSON → "3"). Rendered, that's zero diff
-	// rows: an empty panel, still counted in Summary.Changed and listed in the
-	// tree as +0/−0. Marshal each side once here and drop those no-ops before
-	// anything counts or renders them, so a resource appears only when it has a
-	// real textual difference. (Added/removed always have one populated side, so
-	// only "changed" can collapse to a no-op.)
+	// pairChanges (internal/engine) classifies a change by typed inequality
+	// (reflect.DeepEqual over the normalized values), so a difference that is
+	// only a type — e.g. replicas: 3 (int) vs 3.0 (float64) — arrives as
+	// "changed" yet marshals to identical YAML through sigs.k8s.io/yaml (both
+	// via JSON → "3"). Rendered, that's zero diff rows: an empty panel, still
+	// counted in Summary.Changed and listed in the tree as +0/−0. Marshal each
+	// side once here and drop those no-ops before anything counts or renders
+	// them, so a resource appears only when it has a real textual difference.
+	// (Added/removed always have one populated side, so only "changed" can
+	// collapse to a no-op.)
 	kept := make([]marshaledChange, 0, len(in.Changes))
 	for _, c := range in.Changes {
 		oldYAML, err := marshalYAML(c.Old)

@@ -4,12 +4,15 @@ import (
 	"testing"
 
 	"github.com/home-operations/flate/pkg/manifest"
+
+	"github.com/home-operations/konflate/internal/diff"
 )
 
 // TestParentInfos covers the Flux parent index the lint rules consume: docs
 // are found across both manifest sets, the head side wins for parents present
-// on both (the post-merge truth), the base side fills in removed parents, and
-// non-Flux lookalikes are excluded.
+// on both (the post-merge truth), the base side fills in removed parents,
+// non-Flux lookalikes are excluded, and the selection's Objects fill parents
+// no rendered document covers, behind any document of the same side.
 func TestParentInfos(t *testing.T) {
 	t.Parallel()
 	ks := func(name string, suspend, prune bool, apiVersion string) map[string]any {
@@ -28,38 +31,76 @@ func TestParentInfos(t *testing.T) {
 			"spec":       map[string]any{"suspend": suspend},
 		}
 	}
+	// object parses a doc into the typed form a selection's Objects carry.
+	object := func(doc map[string]any) manifest.BaseManifest {
+		t.Helper()
+		doc = manifest.DeepCopyMap(doc)
+		spec := doc["spec"].(map[string]any)
+		spec["interval"] = "1h"
+		if doc["kind"] == "Kustomization" {
+			spec["path"] = "./x"
+			spec["sourceRef"] = map[string]any{"kind": "GitRepository", "name": "flux-system"}
+		} else {
+			spec["chart"] = map[string]any{"spec": map[string]any{
+				"chart": "x", "sourceRef": map[string]any{"kind": "HelmRepository", "name": "x"},
+			}}
+		}
+		parsed, err := manifest.ParseDoc(doc, manifest.ParseDocOptions{})
+		if err != nil {
+			t.Fatalf("ParseDoc: %v", err)
+		}
+		return parsed.Object
+	}
 	parent := manifest.NamedResource{Kind: "Kustomization", Namespace: "flux-system", Name: "root"}
 
-	base := map[manifest.NamedResource][]map[string]any{
-		parent: {
-			ks("apps", false, true, "kustomize.toolkit.fluxcd.io/v1"),  // suspend flips on head
-			ks("gone", false, false, "kustomize.toolkit.fluxcd.io/v1"), // removed by the PR: base fills in
-			hr("plex", false),
+	base := side{
+		manifests: map[manifest.NamedResource][]map[string]any{
+			parent: {
+				ks("apps", false, true, "kustomize.toolkit.fluxcd.io/v1"),  // suspend flips on head
+				ks("gone", false, false, "kustomize.toolkit.fluxcd.io/v1"), // removed by the PR: base fills in
+				hr("plex", false),
+			},
+		},
+		objects: []manifest.BaseManifest{
+			object(ks("catalog-base", false, false, "kustomize.toolkit.fluxcd.io/v1")), // head Object wins
 		},
 	}
-	head := map[manifest.NamedResource][]map[string]any{
-		parent: {
-			ks("apps", true, true, "kustomize.toolkit.fluxcd.io/v1"), // head wins: suspended post-merge
-			hr("plex", false),
-			ks("argo-lookalike", true, true, "example.io/v1"), // wrong API group: excluded
+	head := side{
+		manifests: map[manifest.NamedResource][]map[string]any{
+			parent: {
+				ks("apps", true, true, "kustomize.toolkit.fluxcd.io/v1"), // head wins: suspended post-merge
+				hr("plex", false),
+				ks("argo-lookalike", true, true, "example.io/v1"), // wrong API group: excluded
+			},
+		},
+		objects: []manifest.BaseManifest{
+			object(ks("apps", false, false, "kustomize.toolkit.fluxcd.io/v1")),       // a same-side doc wins over it
+			object(ks("unchanged", true, true, "kustomize.toolkit.fluxcd.io/v1")),    // no doc: Object fills in
+			object(ks("catalog-base", true, true, "kustomize.toolkit.fluxcd.io/v1")), // head wins over base
+			object(hr("sonarr", true)), // HelmRelease suspend from its Object
 		},
 	}
 
 	got := parentInfos(base, head)
 
-	apps := got["Kustomization flux-system/apps"]
-	if !apps.Found || !apps.IsKustomization || !apps.Suspended || !apps.Prune {
-		t.Errorf("apps: head side (suspended, pruning) should win, got %+v", apps)
+	cases := []struct {
+		label string
+		want  diff.ParentInfo
+	}{
+		{"Kustomization flux-system/apps", diff.ParentInfo{Found: true, IsKustomization: true, Suspended: true, Prune: true}},
+		{"Kustomization flux-system/gone", diff.ParentInfo{Found: true, IsKustomization: true}},
+		{"HelmRelease media/plex", diff.ParentInfo{Found: true}},
+		{"Kustomization flux-system/unchanged", diff.ParentInfo{Found: true, IsKustomization: true, Suspended: true, Prune: true}},
+		{"Kustomization flux-system/catalog-base", diff.ParentInfo{Found: true, IsKustomization: true, Suspended: true, Prune: true}},
+		{"HelmRelease media/sonarr", diff.ParentInfo{Found: true, Suspended: true}},
+		{"Kustomization flux-system/argo-lookalike", diff.ParentInfo{}}, // non-Flux lookalike excluded
 	}
-	gone := got["Kustomization flux-system/gone"]
-	if !gone.Found || gone.Prune {
-		t.Errorf("gone: removed parent should resolve from base (prune false), got %+v", gone)
-	}
-	plex := got["HelmRelease media/plex"]
-	if !plex.Found || plex.IsKustomization || plex.Suspended {
-		t.Errorf("plex: HelmRelease facts wrong, got %+v", plex)
-	}
-	if _, ok := got["Kustomization flux-system/argo-lookalike"]; ok {
-		t.Error("non-Flux Kustomization lookalike must be excluded")
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			if g := got[tc.label]; g != tc.want {
+				t.Errorf("parentInfos[%q] = %+v, want %+v", tc.label, g, tc.want)
+			}
+		})
 	}
 }

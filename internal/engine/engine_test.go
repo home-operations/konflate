@@ -719,46 +719,117 @@ func TestSplitRef(t *testing.T) {
 	}
 }
 
-func TestDropFailedParents(t *testing.T) {
+func TestRenderFailures(t *testing.T) {
 	t.Parallel()
-	// A HelmRelease whose head render timed out: base produced its resources, head
-	// produced none, so they pair as "removed" — a phantom deletion of every CRD.
-	// Plus a genuine change under a healthy parent.
-	const failed = "HelmRelease kube-system/snapshot-controller"
-	changes := []diff.Change{
-		{Status: "removed", Kind: "CustomResourceDefinition", Name: "volumesnapshots.snapshot.storage.k8s.io", Parent: failed},
-		{Status: "removed", Kind: "ClusterRole", Name: "snapshot-controller", Parent: failed},
-		{Status: "changed", Kind: "Deployment", Namespace: "media", Name: "plex", Parent: "HelmRelease media/plex"},
+	hr := func(ns, name string) manifest.NamedResource {
+		return manifest.NamedResource{Group: manifest.HelmReleaseDomain, Kind: manifest.KindHelmRelease, Namespace: ns, Name: name}
 	}
-	failures := []api.RenderFailure{{Parent: failed, Message: "chart source OCIRepository/kube-system/snapshot-controller not ready: timeout"}}
-
-	got := dropFailedParents(changes, failures)
-	if len(got) != 1 || got[0].Parent != "HelmRelease media/plex" {
-		t.Fatalf("phantom changes under a failed parent must be dropped; kept %+v", got)
+	failed := func(entries ...any) map[manifest.NamedResource]orchestrator.StatusInfo {
+		out := map[manifest.NamedResource]orchestrator.StatusInfo{}
+		for i := 0; i < len(entries); i += 2 {
+			out[entries[i].(manifest.NamedResource)] = orchestrator.StatusInfo{Message: entries[i+1].(string)}
+		}
+		return out
 	}
-	// No failures → every change passes through untouched.
-	if all := dropFailedParents(changes, nil); len(all) != len(changes) {
-		t.Errorf("with no failures, all %d changes should survive; got %d", len(changes), len(all))
+	cases := []struct {
+		name       string
+		base, head map[manifest.NamedResource]orchestrator.StatusInfo
+		want       []api.RenderFailure
+	}{
+		{"nothing failed", nil, failed(), nil},
+		{
+			"base only is labelled base",
+			failed(hr("a", "x"), "base failed"), nil,
+			[]api.RenderFailure{{Parent: "HelmRelease a/x", Message: "base failed", Side: api.SideBase}},
+		},
+		{
+			"head only is labelled head",
+			nil, failed(hr("a", "x"), "head failed"),
+			[]api.RenderFailure{{Parent: "HelmRelease a/x", Message: "head failed", Side: api.SideHead}},
+		},
+		{
+			// The head message is the post-merge truth.
+			"both sides dedup to one entry with the head message",
+			failed(hr("a", "x"), "base failed"), failed(hr("a", "x"), "also failed on head"),
+			[]api.RenderFailure{{Parent: "HelmRelease a/x", Message: "also failed on head", Side: api.SideBoth}},
+		},
+		{
+			// Same label, different group: one entry per label.
+			"dedup by label",
+			failed(hr("a", "x"), "base failed"),
+			failed(manifest.NamedResource{Kind: manifest.KindHelmRelease, Namespace: "a", Name: "x"}, "head failed"),
+			[]api.RenderFailure{{Parent: "HelmRelease a/x", Message: "head failed", Side: api.SideBoth}},
+		},
+		{
+			"sorted by parent",
+			failed(hr("b", "y"), "base failed"), failed(hr("a", "x"), "head failed"),
+			[]api.RenderFailure{
+				{Parent: "HelmRelease a/x", Message: "head failed", Side: api.SideHead},
+				{Parent: "HelmRelease b/y", Message: "base failed", Side: api.SideBase},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := renderFailures(tc.base, tc.head); !slices.Equal(got, tc.want) {
+				t.Errorf("renderFailures = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
-func TestRenderFailures_UnionsBothSidesAndDedups(t *testing.T) {
+// TestCollectSide_ProducerTree covers the producer tree collectSide records
+// for the withholding and removal walks: only Runnable documents get an edge,
+// to the batch that emitted them, and a nil parent is the zero id.
+func TestCollectSide_ProducerTree(t *testing.T) {
 	t.Parallel()
-	base := map[manifest.NamedResource]orchestrator.StatusInfo{
-		{Kind: "HelmRelease", Namespace: "a", Name: "x"}: {Message: "base failed"},
+	ksDoc := func(name string) map[string]any {
+		return map[string]any{
+			"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization",
+			"metadata": map[string]any{"name": name, "namespace": "flux-system"},
+		}
 	}
-	head := map[manifest.NamedResource]orchestrator.StatusInfo{
-		{Kind: "HelmRelease", Namespace: "a", Name: "x"}: {Message: "also failed on head"}, // same parent → deduped
-		{Kind: "HelmRelease", Namespace: "b", Name: "y"}: {Message: "head only"},
+	hrDoc := map[string]any{
+		"apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease",
+		"metadata": map[string]any{"name": "demo", "namespace": "default"},
 	}
-	got := renderFailures(base, head)
-	if len(got) != 2 {
-		t.Fatalf("failures from both sides should union + dedup by parent; got %+v", got)
+	parse := func(doc map[string]any) manifest.BaseManifest {
+		t.Helper()
+		doc = manifest.DeepCopyMap(doc)
+		doc["spec"] = map[string]any{"interval": "1h", "path": "./apps", "sourceRef": map[string]any{"kind": "GitRepository", "name": "flux-system"}}
+		parsed, err := manifest.ParseDoc(doc, manifest.ParseDocOptions{})
+		if err != nil {
+			t.Fatalf("ParseDoc: %v", err)
+		}
+		return parsed.Object
 	}
-	if got[0].Parent != "HelmRelease a/x" || got[1].Parent != "HelmRelease b/y" {
-		t.Errorf("expected sort by parent; got %+v", got)
+	apps := parse(ksDoc("apps"))
+	renderErr := errors.New("current snapshot: schedule: boom")
+	runs := []orchestrator.Rendered{
+		{ID: manifest.TreeID{Cluster: ".", Side: manifest.TreeBase}, Complete: true, Result: &orchestrator.Result{}},
+		{ID: manifest.TreeID{Cluster: ".", Side: manifest.TreeHead}, Complete: true, Err: renderErr, Result: &orchestrator.Result{
+			Manifests: []manifest.DocumentBatch{
+				{Parent: nil, Documents: []map[string]any{ksDoc("apps")}},
+				{Parent: apps, Documents: []map[string]any{hrDoc, res("ConfigMap", "default", "demo", nil)}},
+			},
+		}},
 	}
-	if got[0].Message != "base failed" {
-		t.Errorf("first side's message should win for a parent that failed on both; got %q", got[0].Message)
+	got := collectSide(runs, manifest.TreeHead)
+
+	appsID := manifest.NamedResource{Group: manifest.FluxKustomizeDomain, Kind: manifest.KindKustomization, Namespace: "flux-system", Name: "apps"}
+	demoID := manifest.NamedResource{Group: manifest.HelmReleaseDomain, Kind: manifest.KindHelmRelease, Namespace: "default", Name: "demo"}
+	want := map[manifest.NamedResource]manifest.NamedResource{
+		appsID: {},     // a nil parent maps to the zero id
+		demoID: appsID, // a Runnable doc maps to its batch parent
+	}
+	if !maps.Equal(got.producer, want) {
+		t.Errorf("producer = %v, want %v (the ConfigMap is not Runnable)", got.producer, want)
+	}
+	if !errors.Is(got.err, renderErr) {
+		t.Errorf("err = %v, want the side's Rendered.Err", got.err)
+	}
+	if base := collectSide(runs, manifest.TreeBase); base.err != nil || len(base.producer) != 0 {
+		t.Errorf("clean empty base side = %+v, want no err and no producer edges", base)
 	}
 }

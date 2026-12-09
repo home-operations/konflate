@@ -50,7 +50,7 @@ type Signals struct {
 	Caution   int  `json:"caution"`   // caution-tier warnings (advisory → neutral check)
 	Blocking  int  `json:"blocking"`  // blocking-tier warnings (fail the check), e.g. image-not-found
 	Images    int  `json:"images"`    // container-image changes
-	Failures  int  `json:"failures"`  // resources flate could not render
+	Failures  int  `json:"failures"`  // render failures on either side
 	Routine   bool `json:"routine"`   // only image/chart-version changed, nothing flagged
 }
 

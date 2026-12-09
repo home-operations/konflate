@@ -164,6 +164,33 @@ func TestSummarySections_Failing(t *testing.T) {
 	}
 }
 
+// A render failure names its side when it is not only the head's; all stay in
+// the one red block.
+func TestFailureItems_Side(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		side api.FailureSide
+		want string
+	}{
+		{api.SideHead, "values schema"},
+		{"", "values schema"}, // no side recorded
+		{api.SideBase, "values schema (base only)"},
+		{api.SideBoth, "values schema (also fails on the base branch)"},
+	}
+	for _, tc := range cases {
+		t.Run("side "+string(tc.side), func(t *testing.T) {
+			t.Parallel()
+			d := &api.DiffResult{Failures: []api.RenderFailure{{Parent: "HelmRelease media/plex", Message: "values schema", Side: tc.side}}}
+			if got := failureItems(d); len(got) != 1 || got[0].code != "HelmRelease media/plex" || got[0].detail != tc.want {
+				t.Errorf("failureItems = %+v, want detail %q", got, tc.want)
+			}
+			if gh := summarySectionsFor(d, true).Failing; strings.Count(gh, "[!CAUTION]") != 1 {
+				t.Errorf("the failure belongs in the one red box:\n%s", gh)
+			}
+		})
+	}
+}
+
 func TestSummaryMarkdown_FooterVersion(t *testing.T) {
 	t.Parallel()
 	env := sampleSummaryEnv()
@@ -201,6 +228,12 @@ func TestImpactPhrase(t *testing.T) {
 		{"truncated",
 			api.DiffResult{Summary: api.DiffSummary{Changed: 400}, Impact: api.Impact{Resources: 400, Parents: 9}, Truncated: 100},
 			"**400 resources changed** across 9 apps · 100 not shown"},
+		{"withheld rides with the count",
+			api.DiffResult{Summary: api.DiffSummary{Changed: 1}, Impact: api.Impact{Resources: 1, Parents: 1}, Withheld: 3},
+			"**1 resource changed** across 1 app · 3 withheld"},
+		{"withheld with nothing else rendered",
+			api.DiffResult{Withheld: 179},
+			"no rendered changes · 179 withheld"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

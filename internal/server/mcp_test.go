@@ -490,11 +490,44 @@ func TestRenderDiffText_TruncatesLargeDiff(t *testing.T) {
 			Unified: []api.UnifiedRow{{Kind: "ctx", HTML: big}},
 		})
 	}
-	out := renderDiffText(resources, 0)
+	out := renderDiffText(resources, 0, 0)
 	if len(out) > mcpDiffMaxBytes+1024 {
 		t.Errorf("output not truncated to the budget: %d bytes", len(out))
 	}
 	if !strings.Contains(out, "output truncated") {
 		t.Errorf("truncated output is missing the note:\n…%s", out[max(0, len(out)-160):])
+	}
+}
+
+// TestRenderDiffText_PartialRenderNotes: a render that is missing resources says
+// so after the diff — the render cap and the withheld parents each get a note.
+func TestRenderDiffText_PartialRenderNotes(t *testing.T) {
+	t.Parallel()
+	resources := []api.DiffResource{{Status: "changed", Title: "ConfigMap default/a"}}
+	cases := []struct {
+		name                string
+		truncated, withheld int
+		want, absent        []string
+	}{
+		{"complete", 0, 0, nil, []string{"render cap", "withheld"}},
+		{"render cap", 3, 0, []string{"3 more changed resources omitted by the render cap"}, []string{"withheld"}},
+		{"one withheld parent", 0, 1, []string{"the changes of 1 parent are withheld because a side could not render it"}, []string{"render cap"}},
+		{"both", 1, 179, []string{"1 more changed resource omitted", "the changes of 179 parents are withheld because a side could not render them"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := renderDiffText(resources, tc.truncated, tc.withheld)
+			for _, s := range tc.want {
+				if !strings.Contains(out, s) {
+					t.Errorf("missing %q:\n%s", s, out)
+				}
+			}
+			for _, s := range tc.absent {
+				if strings.Contains(out, s) {
+					t.Errorf("unexpected %q:\n%s", s, out)
+				}
+			}
+		})
 	}
 }

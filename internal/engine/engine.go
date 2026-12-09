@@ -5,7 +5,8 @@
 //
 // The server depends on the [Engine] interface (not the concrete type) so it
 // can be exercised with a fake; the pairing and image-extraction logic is pure
-// and unit-tested directly, while the clone+render path is integration-tested.
+// and unit-tested directly, the render path is covered offline by diffTrees
+// fixture tests, and the clone by the env-gated integration test.
 package engine
 
 import (
@@ -14,11 +15,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/home-operations/flate/pkg/manifest"
@@ -70,6 +73,11 @@ type flateEngine struct {
 	// restrictEgress turns on flate's SSRF egress guard for source fetches (see
 	// config.EgressRestricted): on by default while rendering untrusted fork PRs.
 	restrictEgress bool
+
+	// trimFailed records that the last attempt to discard flate's store
+	// failed, so a failure that repeats on every render (a store that is a
+	// mount point or a symlink) is logged once rather than per render.
+	trimFailed atomic.Bool
 }
 
 // New builds the production Engine from config. gitToken authenticates the
@@ -111,7 +119,7 @@ func New(cfg *config.Config, gitToken gitclone.TokenFunc) Engine {
 // whole operation is bounded by diffTimeout (when set) so one PR can't hold a
 // render slot indefinitely — the deadline flows into the git fetch and both
 // flate renders via ctx.
-func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, err error) {
+func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (api.DiffResult, error) {
 	if e.diffTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, e.diffTimeout)
@@ -123,7 +131,13 @@ func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, er
 		return api.DiffResult{}, fmt.Errorf("engine: clone PR #%d: %w", pr.Number, err)
 	}
 	defer clone.Cleanup()
+	return e.diffTrees(ctx, clone.BaseDir, clone.HeadDir, pr)
+}
 
+// diffTrees renders a cloned base/head pair and builds the diff; Diff's
+// clone-free core, so a test can drive the real render path against fixture
+// trees.
+func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr api.PR) (_ api.DiffResult, err error) {
 	// flate's RenderTrees owns the two-sided render: given a base and a head
 	// tree of the same cluster it detects the files that differ between them
 	// and reconciles each side changed-only (only resources whose source files
@@ -145,27 +159,32 @@ func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, er
 	//
 	// Per flate's contract the returned err is advisory: a side is incomplete
 	// only on a fatal discovery/bootstrap error, whereas per-resource
-	// reconcile failures leave it complete and ARE the diff's render
-	// failures — they must flow to renderFailures below, not abort the whole
-	// diff (a PR that breaks a chart is exactly the one a reviewer needs to
-	// see). renderUsable gates on that.
+	// reconcile failures, and non-resource errors such as a scheduler that did
+	// not converge, leave it complete. Resource failures ARE the diff's render
+	// failures and the rest become render-incomplete failures (see
+	// diffFailures); neither aborts the whole diff (a PR that breaks a
+	// chart is exactly the one a reviewer needs to see). renderUsable gates on
+	// that.
 	run, err := orchestrator.RenderTrees(ctx, []orchestrator.Tree{
 		{
 			ID:       manifest.TreeID{Cluster: ".", Side: manifest.TreeBase},
-			RepoRoot: clone.BaseDir, Path: joinPath(clone.BaseDir, e.clusterPath), SelfURLs: e.selfURLs,
+			RepoRoot: baseDir, Path: joinPath(baseDir, e.clusterPath), SelfURLs: e.selfURLs,
 		},
 		{
 			ID:       manifest.TreeID{Cluster: ".", Side: manifest.TreeHead},
-			RepoRoot: clone.HeadDir, Path: joinPath(clone.HeadDir, e.clusterPath), SelfURLs: e.selfURLs,
+			RepoRoot: headDir, Path: joinPath(headDir, e.clusterPath), SelfURLs: e.selfURLs,
 		},
 	}, e.renderCfg())
 	if run == nil {
 		return api.DiffResult{}, fmt.Errorf("engine: render PR #%d: %w", pr.Number, err)
 	}
 	// The run lends its documents and objects until Close, so it stays open
-	// until the diff below has copied everything it keeps.
+	// until the diff below has copied everything it keeps. Closing it also
+	// releases flate's store, which is when it can be trimmed.
 	defer func() {
-		if closeErr := run.Close(); closeErr != nil {
+		closeErr := run.Close()
+		e.trimRenderCache()
+		if closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("engine: close the render of PR #%d: %w", pr.Number, closeErr))
 		}
 	}()
@@ -178,19 +197,25 @@ func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, er
 			pr.Number, e.clusterPath, len(clusters), strings.Join(clusters, ", "))
 	}
 	base, head := collectSide(run.Results, manifest.TreeBase), collectSide(run.Results, manifest.TreeHead)
-	headDependsOn, err := headDependsOnGraph(run)
-	if err != nil {
-		return api.DiffResult{}, fmt.Errorf("engine: render PR #%d: %w", pr.Number, err)
+	remaining, selErr := selectPair(run, &base, &head)
+	if selErr != nil {
+		return api.DiffResult{}, fmt.Errorf("engine: render PR #%d: %w", pr.Number, selErr)
 	}
+	// err holds RenderTrees' advisory error until diff.Render below reuses it.
+	failures := diffFailures(err, remaining, base, head)
+	markUnfinished(incompleteRenders(err, remaining, base, head), &base, &head)
 
-	// A parent (HelmRelease/Kustomization) whose render failed on a side produced
-	// no manifests there, so pairing it against the other side reads as a wholesale
-	// add/remove of all its resources — a transient OCI/source timeout looking like
-	// "deleted every CRD" (with false data-loss cautions). Surface the failure, but
-	// drop those phantom changes (and the cautions/image diffs derived from them) so
-	// a timeout can't masquerade as a deletion.
-	failures := renderFailures(base.failed, head.failed)
-	changes := dropFailedParents(pairChanges(base.manifests, head.manifests), failures)
+	// A parent (HelmRelease/Kustomization) whose render failed on a side, and
+	// everything under it, produced nothing on that side, so pairing it against
+	// the other side reads as a wholesale add/remove of all its resources — a
+	// transient OCI/source timeout looking like "deleted every CRD" (with false
+	// data-loss cautions). Surface the failure, but withhold those parents'
+	// output on both sides (and the cautions/image diffs derived from it) so a
+	// timeout can't masquerade as a deletion — see withheldParents. A parent
+	// rendered on one side only as an unchanged prerequisite pairs as nothing
+	// too — see unchangedParents.
+	withheld, unchanged := withheldParents(base, head), unchangedParents(base, head)
+	changes := pairChanges(dropParents(base.manifests, withheld, unchanged), dropParents(head.manifests, withheld, unchanged))
 	result, err := diff.Render(diff.RenderInput{
 		PRNumber:     pr.Number,
 		HeadSHA:      pr.HeadSHA,
@@ -198,24 +223,48 @@ func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, er
 		Images:       imageChanges(changes),
 		Failures:     failures,
 		MaxResources: e.maxDiffResources,
-		// Flux-semantic parent facts (suspend/prune) for the lint rules,
-		// looked up across the full rendered sets — see parentInfos.
-		Parents: parentInfos(base.manifests, head.manifests),
+		// Flux-semantic parent facts (suspend/prune) for the lint rules, from the
+		// rendered documents and the selection's objects — see parentInfos.
+		Parents: parentInfos(base, head),
 	})
 	if err != nil {
 		return api.DiffResult{}, err
 	}
+	result.Withheld = withheldCount(withheld, unchanged, base, head, failures)
 
-	// Attach the dependsOn-graph signal: a caution for any parent this PR
-	// removes that surviving resources still dependOn. It is derived here (not
-	// in diff.Render) because only the engine holds the flate run and the
-	// declared graph it carries (see headDependsOnGraph).
-	result.Warnings = append(result.Warnings, danglingDependsOn(
-		parentSet(base.manifests), parentSet(head.manifests), headDependsOn)...)
-	// Surface HelmReleases whose values the bumped chart no longer defines (flate's
-	// WarnStaleValues), newly stranded by this PR — see staleValues.
-	result.Warnings = append(result.Warnings, staleValues(base.warnings, head.warnings)...)
+	// The engine-derived cautions come from the flate run itself, which only
+	// the engine holds: suspended or skipped parents whose output is withheld,
+	// a parent this PR removes that surviving resources still dependOn, and
+	// HelmReleases whose values the bumped chart no longer defines (flate's
+	// WarnStaleValues), newly stranded by this PR — see each helper.
+	appendEngineWarnings(&result,
+		withheldWarnings(withheld, unchanged, base, head, failures),
+		danglingDependsOn(removedParents(base, head, withheld), dependsOnGraph(fluxObjects(head.objects))),
+		staleValues(base.warnings, head.warnings))
 	return result, nil
+}
+
+// trimRenderCache discards flate's on-disk store once its index outgrows
+// renderStoreIndexLimit (see discardOversizedStore). While any render, in this
+// process or another sharing the cache dir, holds the store it does nothing;
+// the last render to release the store trims it. The discarded store is
+// deleted in the background. It takes no context, as it is the render's
+// cleanup: it runs after a cancelled or timed-out render too.
+func (e *flateEngine) trimRenderCache() {
+	trash, indexBytes, err := discardOversizedStore(e.cacheDir, renderStoreIndexLimit)
+	switch {
+	case err != nil:
+		if e.trimFailed.CompareAndSwap(false, true) {
+			slog.Warn("discarding flate's oversized cache failed; repeats are not logged until it succeeds",
+				"dir", e.cacheDir, "index_bytes", indexBytes, "error", err)
+		}
+	case trash != "":
+		e.trimFailed.Store(false)
+		slog.Info("discarded flate cache", "dir", e.cacheDir, "index_bytes", indexBytes, "limit_bytes", renderStoreIndexLimit)
+		go removeDiscardedStore(trash, slog.Default())
+	default:
+		slog.Debug("flate cache index", "dir", e.cacheDir, "index_bytes", indexBytes, "limit_bytes", renderStoreIndexLimit)
+	}
 }
 
 // renderUsable reports whether a RenderTrees outcome yields a diff worth
@@ -228,8 +277,10 @@ func (e *flateEngine) Diff(ctx context.Context, pr api.PR) (_ api.DiffResult, er
 //   - A cancelled or timed-out context (konflate's DiffTimeout) left the render
 //     incomplete: resources that never reconciled would read as missing, so a
 //     partial diff would mislead.
-//   - Otherwise a non-nil err is per-resource reconcile failures: the diff is
-//     real and those failures surface via renderFailures, so proceed.
+//   - Otherwise a non-nil err is per-resource failures, which Result.Failed
+//     lists (see renderFailures), or a non-resource error such as a scheduler
+//     that did not converge, which diffFailures reports; either way the
+//     run is usable, so proceed.
 func renderUsable(runs []orchestrator.Rendered, err error) bool {
 	if len(runs) == 0 {
 		return false
@@ -257,21 +308,43 @@ func clusterIDs(runs []orchestrator.Rendered) []string {
 	return slices.Compact(out)
 }
 
-// side is one comparison side's render output.
+// side is one comparison side's render outcome: flate's raw reporting snapshot
+// for the tree, plus the paired selection's evidence about it (filled by
+// selectPair).
 type side struct {
-	// manifests is the rendered output keyed by the producing parent — every
-	// Kustomization/HelmRelease that rendered on this side, even to zero docs.
+	// manifests is the raw reporting snapshot keyed by producing parent: one
+	// entry per parent that emitted at least one document on this side (the
+	// zero NamedResource for a nil parent). flate renders changed-only, so a
+	// parent outside the change, or one that failed, was suspended or sits
+	// under one that did, is absent, and an unchanged prerequisite can be
+	// present on one side only; absence alone is not removal (see
+	// withheldParents, unchangedParents, removedParents).
 	manifests map[manifest.NamedResource][]map[string]any
-	failed    map[manifest.NamedResource]orchestrator.StatusInfo
+	failed    map[manifest.NamedResource]orchestrator.StatusInfo // Result.Failed: failed and dependency-blocked objects
 	warnings  []manifest.Warning
+	err       error // Rendered.Err: this side's advisory error, nil when clean
+	// unfinished is set when flate could not finish this side's render (see
+	// incompleteRenders and markUnfinished).
+	unfinished bool
+	// producer maps each Runnable document this side emitted to the parent
+	// that emitted it — the producer tree the withholding and removal walks
+	// climb.
+	producer    map[manifest.NamedResource]manifest.NamedResource
+	objects     []manifest.BaseManifest                            // paired Selection.Objects (borrowed until Close)
+	statuses    map[manifest.NamedResource]orchestrator.StatusInfo // paired Selection.Statuses
+	unavailable map[manifest.NamedResource]orchestrator.StatusInfo // paired Selection.Unavailable
 }
 
 // collectSide gathers the run of one comparison side (one per side once
-// clusterIDs has ruled out a multi-cluster expansion).
+// clusterIDs has ruled out a multi-cluster expansion). A producer edge is
+// keyed by the raw document's identity, which normalization does not change;
+// a later batch overwrites an earlier one, deterministically since flate
+// sorts the batches.
 func collectSide(runs []orchestrator.Rendered, which manifest.TreeSide) side {
 	out := side{
 		manifests: map[manifest.NamedResource][]map[string]any{},
 		failed:    map[manifest.NamedResource]orchestrator.StatusInfo{},
+		producer:  map[manifest.NamedResource]manifest.NamedResource{},
 	}
 	for _, run := range runs {
 		if run.ID.Side != which {
@@ -283,9 +356,15 @@ func collectSide(runs []orchestrator.Rendered, which manifest.TreeSide) side {
 				parent = batch.Parent.Named()
 			}
 			out.manifests[parent] = append(out.manifests[parent], batch.Documents...)
+			for _, doc := range batch.Documents {
+				if id := manifest.DocIdentity(doc); id.KindInfo().Runnable {
+					out.producer[id] = parent
+				}
+			}
 		}
 		maps.Copy(out.failed, run.Result.Failed)
 		out.warnings = append(out.warnings, run.Result.Warnings...)
+		out.err = run.Err
 	}
 	return out
 }
@@ -313,9 +392,10 @@ func collectSide(runs []orchestrator.Rendered, which manifest.TreeSide) side {
 // OCI layers, git sources, persisted renders) on the operator-mounted volume
 // so it survives restarts. flate opens the cache per RenderTrees call and
 // concurrent diffs share one open owner, so the head render reuses what the
-// base render fetched and a second PR reuses what the first did; it stays
-// closed between diffs, which is when an operator's `flate cache gc` can take
-// the store's exclusive lock.
+// base render fetched and a second PR reuses what the first did. It stays
+// closed between diffs, which is when trimRenderCache can discard it. Part of
+// the store is keyed on the tree paths, which is why the mirror reuses a fixed
+// set of work directories.
 func (e *flateEngine) renderCfg() orchestrator.Config {
 	return orchestrator.Config{
 		CacheDir:          e.cacheDir,
@@ -465,13 +545,12 @@ func unionKeys[K comparable, V any](ms ...map[K]V) []K {
 //
 //   - Secret data/stringData values — opaque and often render-random or
 //     sensitive; whether keys were added/removed still shows. This is the
-//     load-bearing scrub: since flate 0.3.4 WipeSecrets covers only SOPS
-//     ciphertext, so cleartext Secret values flow through the render and
-//     are redacted here.
+//     only Secret scrub: flate keeps SOPS ciphertext and removes only the
+//     SOPS metadata (manifest.SanitizeDocument), so cleartext Secret values
+//     flow through the render and are redacted here.
 //   - PEM cert/key material anywhere (a chart-minted TLS cert, a CRD/
 //     webhook caBundle injected at render time) — different on every
-//     render; flate wipes SOPS material, not what a chart renders into
-//     output.
+//     render, and flate leaves what a chart renders into output as it is.
 func redact(m map[string]any) {
 	if manifest.DocKind(m) == manifest.KindSecret {
 		redactSecretValues(m)
@@ -558,48 +637,33 @@ func pemToken(pem string) (string, bool) {
 	return "", false
 }
 
-// renderFailures converts flate's per-parent render failures into the API shape,
-// unioning the base and head sides (a source can time out on either) and
-// deduping a parent that failed on both (first side's message wins). konflate
-// also drops the failed parents' resources from the diff (see dropFailedParents),
-// so this list is the only place such a parent surfaces.
-func renderFailures(sides ...map[manifest.NamedResource]orchestrator.StatusInfo) []api.RenderFailure {
-	msgByParent := map[string]string{}
-	for _, failed := range sides {
-		for nr, info := range failed {
-			if label := parentLabel(nr); msgByParent[label] == "" {
-				msgByParent[label] = info.Message
-			}
-		}
+// renderFailures converts flate's per-side Result.Failed into the API shape:
+// one entry per failed object label, with the side(s) it failed on (a source
+// can time out on either), the head message when both failed (the post-merge
+// truth), sorted by Parent then Message. konflate also withholds the failed
+// parents' output from the diff (see withheldParents), so this list is the
+// only place such a parent surfaces. Nil when nothing failed.
+func renderFailures(base, head map[manifest.NamedResource]orchestrator.StatusInfo) []api.RenderFailure {
+	byParent := map[string]api.RenderFailure{}
+	for nr, info := range base {
+		label := parentLabel(nr)
+		byParent[label] = api.RenderFailure{Parent: label, Message: info.Message, Side: api.SideBase}
 	}
-	if len(msgByParent) == 0 {
+	for nr, info := range head {
+		label, where := parentLabel(nr), api.SideHead
+		if prev, ok := byParent[label]; ok && prev.Side != api.SideHead {
+			where = api.SideBoth
+		}
+		byParent[label] = api.RenderFailure{Parent: label, Message: info.Message, Side: where}
+	}
+	if len(byParent) == 0 {
 		return nil
 	}
-	out := make([]api.RenderFailure, 0, len(msgByParent))
-	for label, msg := range msgByParent {
-		out = append(out, api.RenderFailure{Parent: label, Message: msg})
-	}
+	out := slices.Collect(maps.Values(byParent))
 	slices.SortFunc(out, func(a, b api.RenderFailure) int {
 		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Message, b.Message))
 	})
 	return out
-}
-
-// dropFailedParents removes changes attributed to a parent that failed to render.
-// That parent produced no manifests on the failed side, so its resources would
-// otherwise pair as phantom adds/removes — e.g. a transient OCI/source timeout
-// showing as "every CRD removed" with false data-loss cautions. The failure is
-// reported on its own (renderFailures); these bogus changes — and the cautions
-// and image diffs computed from them — are dropped.
-func dropFailedParents(changes []diff.Change, failures []api.RenderFailure) []diff.Change {
-	if len(failures) == 0 {
-		return changes
-	}
-	failed := make(map[string]bool, len(failures))
-	for _, f := range failures {
-		failed[f.Parent] = true
-	}
-	return slices.DeleteFunc(changes, func(c diff.Change) bool { return failed[c.Parent] })
 }
 
 func parentLabel(nr manifest.NamedResource) string {

@@ -33,7 +33,8 @@ func TestStore_SetStatusDoesNotResurrectRemovedPR(t *testing.T) {
 // token keys on: unknown-cost PRs (never rendered) read as routine, a render
 // that touched a couple of parents stays routine, and one that fanned out to
 // many parents — via rendered changes, render failures (a Flux bump failing
-// every app), or both combined — reads as sweeping.
+// every app), withheld parents (a broken entry chain), or a combination —
+// reads as sweeping.
 func TestStore_Sweeping(t *testing.T) {
 	t.Parallel()
 	st := newStore()
@@ -71,6 +72,13 @@ func TestStore_Sweeping(t *testing.T) {
 	})
 	if !st.sweeping(pr) {
 		t.Fatal("changed + failed parents must classify together")
+	}
+
+	// A broken entry chain fails one Kustomization on head and withholds the
+	// output of every app under it: the withheld parents carry the fan-out.
+	st.setResult(1, api.DiffResult{Failures: make([]api.RenderFailure, 1), Withheld: sweepingBlastMin - 1})
+	if !st.sweeping(pr) {
+		t.Fatal("withheld parents must count toward the blast radius")
 	}
 }
 
