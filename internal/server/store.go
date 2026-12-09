@@ -488,28 +488,24 @@ func staleJitter(prNumber int, interval time.Duration) time.Duration {
 	return time.Duration(int64(h%uint64(spread)) - spread/2)
 }
 
-// sweepingBlastMin is the last-render blast radius — distinct parents
-// (HelmReleases/Kustomizations) that changed or could not render — at or above
-// which a PR's next render is classified sweeping and serialized by the queue.
-// Routine PRs (an image bump, one app's values) touch a parent or two; a Flux
-// distribution/operator bump re-renders (or fails) every app in the repo, and
-// render memory scales with that fan-out. The threshold trades only latency,
-// never correctness: a big-but-not-repo-wide render classified sweeping merely
-// waits for the token, so it errs low rather than high.
-const sweepingBlastMin = 10
+// sweepingRenderedMin is the number of parents a render rendered (see
+// DiffResult.RenderedParents) at or above which the PR's next render is
+// classified sweeping and serialized by the queue. Render memory scales with
+// the parents rendered, not with the parents whose output changed: a PR that
+// edits every app's Kustomization re-renders every app while all of its
+// changes can sit under one parent. A one-app change renders a few parents;
+// a Flux distribution/operator bump can render every app in the repo. The
+// threshold trades only latency, never correctness: a big-but-not-repo-wide
+// render classified sweeping merely waits for the token, so it errs low
+// rather than high.
+const sweepingRenderedMin = 10
 
-// sweeping classifies pr's next render by the blast radius of its last stored
-// one: Impact.Parents counts the distinct parents with rendered changes,
-// Failures the objects that failed to render on either side, and Withheld the
-// parents whose output was left out under them (or because they were
-// suspended or skipped). The engine withholds a failed or withheld parent's
-// changes, so the three sets are disjoint and their sum approximates the
-// parents the render fanned out to, whichever side failed. A PR with no
-// stored result (never rendered, or never successfully) reads as routine: its
-// cost is unknown until rendered once. Results are persisted and restored at
-// startup, so the classification survives a restart — including one where the
-// previous batch of sweeping renders OOMed the process. Matches the queue's
-// sweepFunc.
+// sweeping classifies pr's next render by how many parents its last stored one
+// rendered (DiffResult.RenderedParents). A PR with no stored result (never
+// rendered, or never successfully) reads as routine: its cost is unknown until
+// rendered once. Results are persisted and restored at startup, so the
+// classification survives a restart — including one where the previous batch
+// of sweeping renders OOMed the process. Matches the queue's sweepFunc.
 func (s *store) sweeping(pr api.PR) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -517,7 +513,7 @@ func (s *store) sweeping(pr api.PR) bool {
 	if j == nil || j.result == nil {
 		return false
 	}
-	return j.result.Impact.Parents+len(j.result.Failures)+j.result.Withheld >= sweepingBlastMin
+	return j.result.RenderedParents >= sweepingRenderedMin
 }
 
 // markClosed freezes a PR as merged: it keeps its last rendered diff but stamps

@@ -31,7 +31,9 @@ func TestStore_PersistsAcrossRestart(t *testing.T) {
 	// First process: render an open PR (#1) and render-then-merge another (#2).
 	s1 := open()
 	s1.upsertPR(api.PR{Number: 1, HeadSHA: "a", Open: true}, false)
-	s1.setResult(1, api.DiffResult{PRNumber: 1, HeadSHA: "a", Warnings: []api.Warning{{Level: api.LevelCaution}}})
+	s1.setResult(1, api.DiffResult{
+		PRNumber: 1, HeadSHA: "a", Warnings: []api.Warning{{Level: api.LevelCaution}}, RenderedParents: sweepingRenderedMin,
+	})
 	s1.upsertPR(api.PR{Number: 2, HeadSHA: "b", Open: true}, false)
 	s1.setResult(2, api.DiffResult{PRNumber: 2, HeadSHA: "b"})
 	s1.markClosed(2, s1.now())
@@ -49,6 +51,10 @@ func TestStore_PersistsAcrossRestart(t *testing.T) {
 	}
 	if pr1 := prStatus(s2, 1); pr1.ClosedAt != nil || pr1.Signals == nil || pr1.Signals.Caution != 1 {
 		t.Fatalf("PR #1 should be open with recomputed signals; got %+v", pr1)
+	}
+	// Its next render is classified from the restored diff.
+	if !s2.sweeping(api.PR{Number: 1}) {
+		t.Fatal("PR #1's sweeping classification must survive a restart")
 	}
 
 	// #2 is back on the merged shelf (ClosedAt set), frozen at its diff.

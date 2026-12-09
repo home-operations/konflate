@@ -132,10 +132,11 @@ func (q *queue) run(pr api.PR) {
 	// A sweeping render — one whose last render fanned out to a large share of
 	// the cluster (see store.sweeping) — additionally holds the queue's single
 	// sweep token, so at most one is in flight at a time. Render memory scales
-	// with the blast radius, not the PR count: a batch of repo-wide Flux bumps
-	// stacked into every worker slot has a combined live heap no GOMEMLIMIT
-	// pressure can compress and OOMs the pod, while the same renders one at a
-	// time fit fine. Routine renders keep the full slot count throughout.
+	// with the parents a render runs, not the PR count: a batch of repo-wide
+	// Flux bumps stacked into every worker slot has a combined live heap no
+	// GOMEMLIMIT pressure can compress and OOMs the pod, while the same renders
+	// one at a time fit fine. Routine renders keep the full slot count
+	// throughout.
 	//
 	// The token is taken BEFORE a worker slot: a sweeping render waiting its turn
 	// queues outside the worker pool, leaving every slot to routine renders.

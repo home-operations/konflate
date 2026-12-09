@@ -262,7 +262,7 @@ func TestQueue_RunsConcurrently(t *testing.T) {
 	waitTerminal(t, st, 2)
 }
 
-// TestQueue_SerializesSweepingRenders verifies the blast-radius budget: renders
+// TestQueue_SerializesSweepingRenders verifies the sweep token: renders
 // the classifier marks sweeping run at most one at a time (their peak memory
 // scales with the whole repo, so stacking them into every worker slot OOMs the
 // pod), while routine renders keep the full concurrency alongside them.
