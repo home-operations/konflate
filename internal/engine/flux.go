@@ -8,20 +8,30 @@ import (
 	"github.com/home-operations/konflate/internal/diff"
 )
 
-// parentInfos scans the full rendered manifest sets for the Flux Kustomization
-// and HelmRelease documents and returns their suspend/prune facts, keyed by the
-// same "Kind ns/name" label the diff changes carry as Parent. The head side is
-// the post-merge truth and wins; the base side fills in parents the PR removes
-// (so a removal's prune semantics still resolve). The docs are scanned from the
-// manifest VALUES — a Kustomization/HelmRelease is itself a rendered resource
-// of whatever produced it — so the index covers every parent the cluster
-// declares, changed by this PR or not.
-func parentInfos(base, head map[manifest.NamedResource][]map[string]any) map[string]diff.ParentInfo {
+// parentInfos indexes the suspend/prune facts of each producing
+// Kustomization/HelmRelease by the same "Kind ns/name" label the diff changes
+// carry as Parent. It reads the KS/HR documents in the rendered manifests
+// first — a Kustomization/HelmRelease is itself a rendered resource of
+// whatever produced it — then fills parents no rendered document covers from
+// the paired selection's Objects: flate keeps an unchanged Kustomization's
+// full spec there (suspend, prune), and a HelmRelease's suspend. Order: base
+// Objects, base docs, head Objects, head docs, so the head side (the
+// post-merge truth) wins, the base side fills in parents the PR removes (so a
+// removal's prune semantics still resolve), and a rendered document wins over
+// its catalog form. A parent in neither stays Found=false, and the
+// parent-aware rules stay quiet.
+func parentInfos(base, head side) map[string]diff.ParentInfo {
 	out := map[string]diff.ParentInfo{}
-	// Base first, head second: same key ⇒ the head-side doc overwrites, making
-	// the post-merge spec the one the rules see.
-	for _, side := range []map[manifest.NamedResource][]map[string]any{base, head} {
-		for _, docs := range side {
+	for _, s := range []side{base, head} {
+		for _, obj := range s.objects {
+			switch o := obj.(type) {
+			case *manifest.Kustomization:
+				out[parentLabel(o.Named())] = diff.ParentInfo{Found: true, IsKustomization: true, Suspended: o.Suspend, Prune: o.Prune}
+			case *manifest.HelmRelease:
+				out[parentLabel(o.Named())] = diff.ParentInfo{Found: true, Suspended: o.Suspend}
+			}
+		}
+		for _, docs := range s.manifests {
 			for _, doc := range docs {
 				kind, _ := doc["kind"].(string)
 				if kind != "Kustomization" && kind != "HelmRelease" {

@@ -1432,9 +1432,10 @@ button.sum-pill:hover {
 .flag.blocking {
   border-left-color: var(--danger);
 }
-/* The inline "blocking" badge leads the flag title; a hair smaller than the
-   title text so the resource name stays the anchor. */
-.flag-title .badge.blocking {
+/* The inline "blocking" (or muted side) badge leads the flag title; a hair
+   smaller than the title text so the resource name stays the anchor. */
+.flag-title .badge.blocking,
+.flag-title .badge.muted {
   font-family: var(--font-sans);
   font-size: 10px;
   text-transform: uppercase;

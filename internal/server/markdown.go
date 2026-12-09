@@ -229,9 +229,9 @@ func impactPhrase(d *api.DiffResult) string {
 }
 
 // impactTail is the scope that follows a resource count in the headline and the
-// routine tip: " across N apps · N CRDs · N not shown", each term only when
-// non-zero. "not shown" is the one cue that the linked render is partial, so it
-// must ride along wherever the count does.
+// routine tip: " across N apps · N CRDs · N not shown · N withheld", each term
+// only when non-zero. "not shown" and "withheld" are the cues that the linked
+// render is partial, so they must ride along wherever the count does.
 func impactTail(d *api.DiffResult) string {
 	var b strings.Builder
 	if d.Impact.Parents > 0 {
@@ -242,6 +242,9 @@ func impactTail(d *api.DiffResult) string {
 	}
 	if d.Truncated > 0 {
 		fmt.Fprintf(&b, " · %d not shown", d.Truncated)
+	}
+	if d.Withheld > 0 {
+		fmt.Fprintf(&b, " · %d withheld", d.Withheld)
 	}
 	return b.String()
 }
@@ -339,11 +342,19 @@ func sectionFailing(d *api.DiffResult, admonitions bool) string {
 	return mdBlock(true, "CAUTION", "", items)
 }
 
-// failureItems maps render failures to block items (Parent → code, Message → detail).
+// failureItems maps render failures to block items (Parent → code, Message →
+// detail), naming the side when it is not only the head's.
 func failureItems(d *api.DiffResult) []mdItem {
 	items := make([]mdItem, len(d.Failures))
 	for i, f := range d.Failures {
-		items[i] = mdItem{code: f.Parent, detail: f.Message}
+		detail := f.Message
+		switch f.Side {
+		case api.SideBase:
+			detail += " (base only)"
+		case api.SideBoth:
+			detail += " (also fails on the base branch)"
+		}
+		items[i] = mdItem{code: f.Parent, detail: detail}
 	}
 	return items
 }

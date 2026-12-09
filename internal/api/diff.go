@@ -45,10 +45,24 @@ type DiffResult struct {
 	// in a GitOps review: what actually gets deployed.
 	Images []ImageChange `json:"images"`
 
-	// Failures lists resources flate could not render on the head side
-	// (orchestrator.Result.Failed/Orphans) — a PR that breaks templating
-	// surfaces here, before merge, instead of failing in-cluster.
+	// Failures lists the objects flate could not render on either side of the
+	// diff (orchestrator.Result.Failed: failed and dependency-blocked
+	// Kustomizations, HelmReleases and sources), each labelled with the side it
+	// failed on, plus a RenderIncomplete entry for each side whose render flate
+	// could not finish. A PR that breaks templating surfaces here, before
+	// merge, instead of failing in-cluster. A parent that failed on a side has
+	// its changes, and those of everything under it, withheld from the diff
+	// (see Withheld).
 	Failures []RenderFailure `json:"failures"`
+
+	// Withheld is the number of producing parents (HelmReleases/Kustomizations)
+	// whose changes were left out of the diff because a side could not render
+	// them (the parent, or one above it, failed, was blocked, suspended or
+	// skipped there, so its resources would otherwise read as wholesale
+	// additions or removals) and that Failures does not already list. A parent
+	// can be withheld while this is 0: a failed Kustomization with no products,
+	// which Failures lists.
+	Withheld int `json:"withheld,omitempty"`
 
 	// Warnings are heuristic flags over the rendered diff (data-loss, privilege,
 	// RBAC, availability). Advisory by default (LevelCaution → a neutral check);
@@ -140,11 +154,30 @@ const (
 	ImageMissing ImageUpstream = "missing"
 )
 
-// RenderFailure is a resource flate could not render on the head side.
+// RenderFailure is an object flate could not render on one or both sides of
+// the diff, or a side whose render flate could not finish (Parent ==
+// RenderIncomplete).
 type RenderFailure struct {
-	Parent  string `json:"parent"`  // producing HelmRelease/Kustomization, "Kind ns/name"
-	Message string `json:"message"` // the render/reconcile error
+	Parent  string `json:"parent"`  // the failed object, "Kind ns/name"; RenderIncomplete for an unfinished render
+	Message string `json:"message"` // flate's error; the head side's when both sides failed
+	// Side is where the object failed. It is empty on a RenderIncomplete
+	// entry, whose Message names the side when flate's error does, and on a
+	// persisted diff that records no side.
+	Side FailureSide `json:"side,omitempty"`
 }
+
+// FailureSide is the comparison side a render failure occurred on.
+type FailureSide string
+
+const (
+	SideBase FailureSide = "base" // only on the merge-base
+	SideHead FailureSide = "head" // only on the PR head
+	SideBoth FailureSide = "both" // on both sides
+)
+
+// RenderIncomplete is the Parent of a failure that reports a side whose render
+// flate could not finish.
+const RenderIncomplete = "render incomplete"
 
 // Level is a warning's severity tier. It is a string type so the JSON contract
 // (and the generated TypeScript union) stays the plain value.

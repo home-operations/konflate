@@ -314,23 +314,26 @@ func (s *Server) mcpPRDiff(_ context.Context, _ *mcp.CallToolRequest, in mcpDiff
 	}
 
 	resources := env.Diff.Resources
-	renderTruncated := env.Diff.Truncated
+	renderTruncated, withheld := env.Diff.Truncated, env.Diff.Withheld
 	if in.Resource != "" {
 		resources = filterResources(resources, in.Resource)
 		if len(resources) == 0 {
 			return mcpError("No resource matching %q in PR #%d. Available: %s",
 				in.Resource, in.Number, availableResources(env.Diff.Resources)), nil, nil
 		}
-		renderTruncated = 0 // a scoped view isn't "missing" the render-capped resources
+		// A scoped view isn't "missing" the render-capped or withheld resources.
+		renderTruncated, withheld = 0, 0
 	}
-	return mcpText(renderDiffText(resources, renderTruncated)), nil, nil
+	return mcpText(renderDiffText(resources, renderTruncated, withheld)), nil, nil
 }
 
 // renderDiffText renders the resources to a capped plain-text unified diff,
-// appending notes when the byte cap clips the output or when the render itself
-// dropped resources (KONFLATE_MAX_DIFF_RESOURCES). Shared by the get_pr_diff tool
-// and the pr-diff resource so both stay consistent and bounded.
-func renderDiffText(resources []api.DiffResource, renderTruncated int) string {
+// appending notes when the byte cap clips the output, when the render itself
+// dropped resources (KONFLATE_MAX_DIFF_RESOURCES), or when it withheld the
+// changes of parents a side could not render (DiffResult.Withheld). Shared by
+// the get_pr_diff tool and the pr-diff resource so both stay consistent and
+// bounded.
+func renderDiffText(resources []api.DiffResource, renderTruncated, withheld int) string {
 	var b strings.Builder
 	overflow := false
 	for i := range resources {
@@ -362,6 +365,11 @@ func renderDiffText(resources []api.DiffResource, renderTruncated int) string {
 	if renderTruncated > 0 {
 		notes = append(notes, fmt.Sprintf("… %d more changed %s omitted by the render cap (KONFLATE_MAX_DIFF_RESOURCES) …",
 			renderTruncated, plural(renderTruncated, "resource", "resources")))
+	}
+	if withheld > 0 {
+		notes = append(notes, fmt.Sprintf(
+			"… the changes of %d %s are withheld because a side could not render %s (see the summary's render failures and cautions) …",
+			withheld, plural(withheld, "parent", "parents"), plural(withheld, "it", "them")))
 	}
 	if len(notes) > 0 {
 		body += "\n" + strings.Join(notes, "\n") + "\n"
@@ -403,7 +411,7 @@ func (s *Server) mcpReadDiffResource(_ context.Context, req *mcp.ReadResourceReq
 		Contents: []*mcp.ResourceContents{{
 			URI:      uri,
 			MIMEType: mimeTextPlain,
-			Text:     renderDiffText(env.Diff.Resources, env.Diff.Truncated),
+			Text:     renderDiffText(env.Diff.Resources, env.Diff.Truncated, env.Diff.Withheld),
 		}},
 	}, nil
 }

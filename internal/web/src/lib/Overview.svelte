@@ -101,7 +101,12 @@
 {#snippet failuresBody()}
   {#each d?.failures ?? [] as f}
     <div class="flag">
-      <span class="flag-title">{f.parent}</span>
+      <span class="flag-title"
+        >{#if f.side === 'base'}<span class="badge muted" title="Fails only on the base branch, not on this PR's head"
+            >base only</span
+          > {:else if f.side === 'both'}<span class="badge muted" title="Fails on the base branch too">also on base</span
+          > {/if}{f.parent}</span
+      >
       <span class="flag-detail">{f.message}</span>
     </div>
   {/each}

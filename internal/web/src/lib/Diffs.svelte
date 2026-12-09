@@ -274,6 +274,15 @@
                   >{d.truncated} not shown</span
                 >
               {/if}
+              {#if d.withheld}
+                <span
+                  class="impact-trunc"
+                  title="A side could not render {d.withheld} producing {d.withheld === 1
+                    ? 'parent'
+                    : 'parents'}; their changes are left out of the diff."
+                  >{d.withheld} withheld</span
+                >
+              {/if}
             </div>
           {/if}
           {#if store.diffMergeCommand}

@@ -687,6 +687,9 @@ func TestServer_RenderStatusHeader(t *testing.T) {
 		case 2: // rendered, but a resource failed
 			return api.DiffResult{PRNumber: 2, HeadSHA: pr.HeadSHA,
 				Failures: []api.RenderFailure{{Parent: "HelmRelease media/plex", Message: "values schema"}}}, nil
+		case 5: // rendered; the only failure is on the base side
+			return api.DiffResult{PRNumber: 5, HeadSHA: pr.HeadSHA,
+				Failures: []api.RenderFailure{{Parent: "HelmRelease media/plex", Message: "values schema", Side: api.SideBase}}}, nil
 		case 3: // the render itself errored
 			return api.DiffResult{}, fmt.Errorf("clone failed")
 		default: // clean
@@ -697,6 +700,7 @@ func TestServer_RenderStatusHeader(t *testing.T) {
 		{Number: 1, HeadRef: "a", BaseRef: "main", HeadSHA: "s1", Open: true},
 		{Number: 2, HeadRef: "b", BaseRef: "main", HeadSHA: "s2", Open: true},
 		{Number: 3, HeadRef: "c", BaseRef: "main", HeadSHA: "s3", Open: true},
+		{Number: 5, HeadRef: "e", BaseRef: "main", HeadSHA: "s5", Open: true},
 	}
 	s := newTestServer(t, ghCfg("tok"), &fakeProvider{prs: prs}, eng)
 	h := s.mainHandler()
@@ -704,12 +708,14 @@ func TestServer_RenderStatusHeader(t *testing.T) {
 	waitFor(t, s, 1)
 	waitFor(t, s, 2)
 	waitFor(t, s, 3)
+	waitFor(t, s, 5)
 	// #4 is recorded but never rendered → still pending.
 	s.store.upsertPR(api.PR{Number: 4, HeadRef: "d", BaseRef: "main", HeadSHA: "s4", Open: true}, false)
 
 	// The verdict header lets a CI gate pass/fail off the same request it fetches
 	// the comment with — no second JSON call.
-	for n, want := range map[int]string{1: "ok", 2: "failures", 3: "error", 4: "pending"} {
+	// A base-only failure fails the gate like any other.
+	for n, want := range map[int]string{1: "ok", 2: "failures", 3: "error", 4: "pending", 5: "failures"} {
 		rec := do(h, "GET", fmt.Sprintf("/api/prs/%d/summary", n), nil, map[string]string{"Accept": "text/markdown"})
 		if got := rec.Header().Get(renderStatusHeader); got != want {
 			t.Errorf("PR #%d: %s = %q, want %q", n, renderStatusHeader, got, want)

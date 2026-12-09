@@ -74,14 +74,13 @@ func TestDependsOnGraph(t *testing.T) {
 
 func TestDanglingDependsOn(t *testing.T) {
 	base, app, db, other := ks("base"), ks("app"), ks("db"), ks("other")
-	baseParents := map[manifest.NamedResource]struct{}{base: {}, app: {}, db: {}, other: {}}
-	headParents := map[manifest.NamedResource]struct{}{app: {}, db: {}, other: {}} // base removed
+	removed := map[manifest.NamedResource]struct{}{base: {}}
 	headDependsOn := map[manifest.NamedResource][]manifest.NamedResource{
 		app: {base},        // base was removed → dangling
 		db:  {base, other}, // base dangling; other still present → fine
 	}
 
-	got := danglingDependsOn(baseParents, headParents, headDependsOn)
+	got := danglingDependsOn(removed, headDependsOn)
 	if len(got) != 1 {
 		t.Fatalf("warnings = %d, want 1 (only base is removed-and-referenced): %+v", len(got), got)
 	}
@@ -97,24 +96,23 @@ func TestDanglingDependsOn(t *testing.T) {
 func TestDanglingDependsOn_Quiet(t *testing.T) {
 	base, app, missing := ks("base"), ks("app"), ks("missing")
 
-	// Dependency still rendered in head → not dangling.
+	// Dependency not proven removed (still on head, or never rendered on base,
+	// or not renderable on head — removedParents leaves each out) → quiet.
 	present := danglingDependsOn(
-		map[manifest.NamedResource]struct{}{base: {}, app: {}},
-		map[manifest.NamedResource]struct{}{base: {}, app: {}},
+		map[manifest.NamedResource]struct{}{},
 		map[manifest.NamedResource][]manifest.NamedResource{app: {base}},
 	)
 	if present != nil {
 		t.Errorf("present dependency must not warn: %+v", present)
 	}
 
-	// Target that never rendered (typo / always-missing) → out of scope.
-	never := danglingDependsOn(
-		map[manifest.NamedResource]struct{}{app: {}},
-		map[manifest.NamedResource]struct{}{app: {}},
+	// A removal no surviving dependent references → out of scope.
+	unreferenced := danglingDependsOn(
+		map[manifest.NamedResource]struct{}{base: {}},
 		map[manifest.NamedResource][]manifest.NamedResource{app: {missing}},
 	)
-	if never != nil {
-		t.Errorf("never-rendered target must not warn: %+v", never)
+	if unreferenced != nil {
+		t.Errorf("unreferenced removal must not warn: %+v", unreferenced)
 	}
 }
 

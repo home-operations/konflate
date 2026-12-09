@@ -489,7 +489,7 @@ func staleJitter(prNumber int, interval time.Duration) time.Duration {
 }
 
 // sweepingBlastMin is the last-render blast radius — distinct parents
-// (HelmReleases/Kustomizations) that changed or failed to render — at or above
+// (HelmReleases/Kustomizations) that changed or could not render — at or above
 // which a PR's next render is classified sweeping and serialized by the queue.
 // Routine PRs (an image bump, one app's values) touch a parent or two; a Flux
 // distribution/operator bump re-renders (or fails) every app in the repo, and
@@ -499,10 +499,12 @@ func staleJitter(prNumber int, interval time.Duration) time.Duration {
 const sweepingBlastMin = 10
 
 // sweeping classifies pr's next render by the blast radius of its last stored
-// one: Impact.Parents counts the distinct parents with rendered changes, and
-// each render failure is one parent that produced nothing (its phantom changes
-// are dropped — see engine dropFailedParents), so the two sets are disjoint and
-// their sum is the parents the render actually fanned out to. A PR with no
+// one: Impact.Parents counts the distinct parents with rendered changes,
+// Failures the objects that failed to render on either side, and Withheld the
+// parents whose output was left out under them (or because they were
+// suspended or skipped). The engine withholds a failed or withheld parent's
+// changes, so the three sets are disjoint and their sum approximates the
+// parents the render fanned out to, whichever side failed. A PR with no
 // stored result (never rendered, or never successfully) reads as routine: its
 // cost is unknown until rendered once. Results are persisted and restored at
 // startup, so the classification survives a restart — including one where the
@@ -515,7 +517,7 @@ func (s *store) sweeping(pr api.PR) bool {
 	if j == nil || j.result == nil {
 		return false
 	}
-	return j.result.Impact.Parents+len(j.result.Failures) >= sweepingBlastMin
+	return j.result.Impact.Parents+len(j.result.Failures)+j.result.Withheld >= sweepingBlastMin
 }
 
 // markClosed freezes a PR as merged: it keeps its last rendered diff but stamps

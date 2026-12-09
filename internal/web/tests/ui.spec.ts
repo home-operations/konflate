@@ -117,6 +117,12 @@ test('list → review → single-page flow', async ({ page }) => {
   await expect(page.locator('.flag.caution', { hasText: 'StatefulSet' })).toBeVisible();
   await expect(page.locator('.img-list')).toContainText('ghcr.io/rook/ceph');
   await expect(page.locator('.flag', { hasText: 'plex' })).toBeVisible();
+  // plex records no side: no side badge, and its column is red like any render
+  // failure's.
+  await expect(page.locator('.flag', { hasText: 'plex' }).locator('.badge')).toHaveCount(0);
+  await expect(page.locator('.ov-section', { has: page.locator('h3', { hasText: 'Render failures' }) })).toHaveClass(
+    /fail-section/,
+  );
   // The forge CI check rides next to the PR title on the review header too
   // (#142 is 4/4 green).
   await expect(page.locator('.review-title .check-success')).toBeVisible();
@@ -1145,6 +1151,47 @@ test('the summary always lays out three columns, with a green placeholder for an
   // The empty render-failures column shows the green placeholder, not a flag.
   await expect(cols.nth(0).locator('.ov-empty')).toHaveText('No render failures');
   await expect(cols.nth(0).locator('.flag')).toHaveCount(0);
+});
+
+test('a render failure not only on the head is badged with its side, and every one fails the check', async ({ page }) => {
+  const diff = {
+    ...diffEnvelope.diff!,
+    failures: [
+      { parent: 'HelmRelease media/plex', message: 'values schema', side: 'base' as const },
+      { parent: 'HelmRelease media/sonarr', message: 'chart not found', side: 'both' as const },
+      { parent: 'HelmRelease media/radarr', message: 'values schema', side: 'head' as const },
+    ],
+  };
+  await page.route('**/api/meta', (r) => r.fulfill({ json: defaultMeta }));
+  await page.route('**/api/prs', (r) => r.fulfill({ json: samplePRs }));
+  await page.route('**/api/prs/142/diff', (r) => r.fulfill({ json: { ...diffEnvelope, diff } }));
+  await page.routeWebSocket('**/ws', () => {});
+  await page.goto('/#/pr/142');
+
+  const column = page.locator('.ov-section', { has: page.locator('h3', { hasText: 'Render failures' }) });
+  await expect(column).toHaveClass(/fail-section/);
+  const baseOnly = column.locator('.flag', { hasText: 'plex' }).locator('.badge.muted');
+  await expect(baseOnly).toHaveText('base only');
+  await expect(baseOnly).toHaveAttribute('title', "Fails only on the base branch, not on this PR's head");
+  await expect(column.locator('.flag', { hasText: 'sonarr' }).locator('.badge.muted')).toHaveText('also on base');
+  await expect(column.locator('.flag', { hasText: 'radarr' }).locator('.badge')).toHaveCount(0);
+});
+
+test('the review header and the row preview count the withheld parents', async ({ page }) => {
+  const env = { ...diffEnvelope, diff: { ...diffEnvelope.diff!, withheld: 3 } };
+  await page.route('**/api/meta', (r) => r.fulfill({ json: defaultMeta }));
+  await page.route('**/api/prs', (r) => r.fulfill({ json: samplePRs }));
+  await page.route('**/api/prs/142/diff', (r) => r.fulfill({ json: env }));
+  await page.route('**/api/prs/142/summary', (r) => r.fulfill({ json: env }));
+  await page.routeWebSocket('**/ws', () => {});
+
+  await page.goto('/');
+  const card = page.locator('.card-li:has(.card-shell[data-pr="142"])');
+  await card.locator('.card-expand').click();
+  await expect(card.locator('.card-preview .pv-trunc')).toHaveText('3 withheld');
+
+  await page.goto('/#/pr/142');
+  await expect(page.locator('.impact-trunc')).toHaveText('3 withheld');
 });
 
 test('the summary grid resolves to 3 / 1 columns by pane width (never an orphaned 2+1)', async ({ page }) => {

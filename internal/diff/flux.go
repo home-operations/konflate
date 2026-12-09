@@ -13,19 +13,21 @@ import (
 // They consume two inputs the generic rules don't have:
 //
 //   - The producing parent's own spec (ParentInfo, looked up by the engine
-//     from the full rendered manifest sets): whether the Kustomization /
-//     HelmRelease is suspended post-merge, and whether a Kustomization
-//     prunes. A diff under a suspended parent won't roll out at all; a
-//     removal under prune: false won't be deleted in-cluster.
+//     from the rendered documents and flate's selection): whether the
+//     Kustomization / HelmRelease is suspended post-merge, and whether a
+//     Kustomization prunes. A diff under a suspended parent won't roll out at
+//     all; a removal under prune: false won't be deleted in-cluster.
 //   - The parent docs themselves when the PR changes them: flipping
 //     spec.suspend freezes or (scarier) unfreezes reconciliation.
 
 // ParentInfo carries the Flux-semantic bits of one producing Kustomization /
 // HelmRelease, keyed in Lint's parents map by the same "Kind ns/name" label
-// Change.Parent uses. The engine looks the doc up in the rendered manifest
-// sets — head side first (the post-merge truth), base side when the PR
-// removes the parent itself. Found=false (the zero value) means the parent
-// doc wasn't located; every rule below then stays quiet rather than guessing.
+// Change.Parent uses. The engine looks the doc up in the rendered documents
+// and flate's selection Objects (see engine parentInfos): per side, a
+// rendered document beats its selection Object; head beats base (the
+// post-merge truth), and base fills in a parent the PR removes. Found=false
+// (the zero value) means the parent doc wasn't located; every rule below then
+// stays quiet rather than guessing.
 type ParentInfo struct {
 	Found           bool
 	IsKustomization bool
