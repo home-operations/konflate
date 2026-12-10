@@ -68,6 +68,11 @@ front.
 5. The three-panel web UI renders it — PRs on the left, changed resources in the
    middle, the diff on the right — and updates live over a websocket as renders
    complete. Diff rendering runs in a bounded, per-PR-coalescing job queue.
+   A render that outgrows konflate's memory limit usually gets it OOM-killed.
+   Sometimes it stalls instead, with the kernel reclaiming memory for minutes
+   while konflate stops responding. On cgroup v2 nodes with PSI enabled,
+   konflate watches its cgroup's memory pressure and exits some 20 to 30 s
+   into such a stall, even mid-shutdown, so it restarts rather than hangs.
 
 By default konflate is **read-only toward your forge** — it writes nothing back.
 [Write-back](#write-back) is **opt-in**: turn it on and konflate posts a commit
