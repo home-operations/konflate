@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.7.2](https://github.com/home-operations/konflate/compare/0.7.1...0.7.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **engine:** label flate's entry Kustomization by its cluster path ([#761](https://github.com/home-operations/konflate/issues/761)) ([b591485](https://github.com/home-operations/konflate/commit/b591485e8cdfcb1005ceaa58a45e48d84aab27e8))
+* **server:** classify sweeping renders by parents rendered and serialize interrupted ones ([#760](https://github.com/home-operations/konflate/issues/760)) ([cb3adda](https://github.com/home-operations/konflate/commit/cb3adda464e83fddc66251213b42c7b986a9a84b))
+* **server:** exit when stalled on memory instead of hanging ([#767](https://github.com/home-operations/konflate/issues/767)) ([20183d0](https://github.com/home-operations/konflate/commit/20183d0b5a788216ea7b20ff24a084f015c564ae))
+* **server:** refuse to start on a state dir another konflate holds ([#763](https://github.com/home-operations/konflate/issues/763)) ([0cfd52d](https://github.com/home-operations/konflate/commit/0cfd52d2b09cc3e59e0f61ecd39fe0517107da0a))
+* **server:** retry a head an exit cut short, even when its diff is stored ([#768](https://github.com/home-operations/konflate/issues/768)) ([db7d87d](https://github.com/home-operations/konflate/commit/db7d87d84bab602e83a7fdebd5896ae27564fdc0))
+
+
+### Documentation
+
+* **chart:** say when the memory limit needs raising ([#762](https://github.com/home-operations/konflate/issues/762)) ([83cc68a](https://github.com/home-operations/konflate/commit/83cc68a8e5ac001d32503e8e1c5328ec6042e570))
+
+
+### Miscellaneous Chores
+
+* **mise:** update tool helm (4.3.2 → 4.3.3) ([#765](https://github.com/home-operations/konflate/issues/765)) ([6b01c1b](https://github.com/home-operations/konflate/commit/6b01c1bca397909c658b231e965533c8c0a72cbf))
+* **mise:** update tool node (26.14.0 → v26.15.0) ([#766](https://github.com/home-operations/konflate/issues/766)) ([fa665cf](https://github.com/home-operations/konflate/commit/fa665cfbfb7f67b0791ef5564ef4c72233f80b9d))
+
 ## [0.7.1](https://github.com/home-operations/konflate/compare/0.7.0...0.7.1) (2026-12-09)
 
 
