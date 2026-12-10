@@ -417,12 +417,14 @@ func (s *Server) refreshPR(ctx context.Context, number int, reason string, force
 	// and already rendered — a metadata-only webhook (labeled/edited/assigned/…),
 	// where the upserted metadata (labels/title) is all that changed. A new push
 	// (advanced head), a retarget (base changed → a different merge-base → a
-	// different diff), a first sighting, a prior error/pending, or a newly-allowed
-	// PR all fall through and enqueue. force skips the gate: the push endpoint is an
+	// different diff), a first sighting, a prior error/pending, a newly-allowed PR,
+	// or a head whose render a process exit cut short (see store.takeStartupRetry)
+	// all fall through and enqueue. force skips the gate: the push endpoint is an
 	// explicit "re-render now" honouring a base-branch move or manual retry the head
 	// SHA can't reflect.
 	if !force && hadPrev && prev.Status == api.JobReady && prev.Diff != nil &&
-		prev.Diff.HeadSHA == pr.HeadSHA && prev.PR.BaseRef == pr.BaseRef && pr.HeadSHA != "" {
+		prev.Diff.HeadSHA == pr.HeadSHA && prev.PR.BaseRef == pr.BaseRef && pr.HeadSHA != "" &&
+		!s.store.takeStartupRetry(pr) {
 		s.log.Debug("skipping render; head and base unchanged and already rendered", "pr", number, "reason", reason)
 		return nil
 	}
@@ -546,7 +548,8 @@ func (s *Server) authorizedPush(r *http.Request) bool {
 }
 
 // refreshList re-lists open PRs from the forge: it renders newly discovered PRs
-// and any whose head advanced, refreshes metadata on the rest (leaving their
+// and any whose head advanced, retries any whose render a process exit cut short
+// (see store.takeStartupRetry), refreshes metadata on the rest (leaving their
 // re-render to the staleness backstop in refreshLoop), and reconciles PRs that
 // have left the open set. Runs at startup and once per RefreshInterval; a
 // verified webhook also calls it when the open-PR set may have changed.
@@ -569,7 +572,7 @@ func (s *Server) refreshList(ctx context.Context) {
 	}
 	s.metrics.prsKnown.Set(float64(len(prs)))
 	open := make(map[int]struct{}, len(prs))
-	var added, advanced, unhidden int
+	var added, advanced, unhidden, retried int
 	for _, pr := range prs {
 		// Every open PR is tracked. One the filter excludes is kept as hidden —
 		// listed (greyed, under the "hidden" pill) but never enqueued, so a fork's
@@ -586,10 +589,16 @@ func (s *Server) refreshList(ctx context.Context) {
 		// just became filter-allowed without a push (e.g. draft → ready under a
 		// !pr.draft filter). Those last two are easy to miss: in polling mode nothing
 		// else enqueues them, and the staleness backstop skips never-rendered jobs, so
-		// they would sit pending / stale forever.
+		// they would sit pending / stale forever. Also retry a head whose render a
+		// process exit cut short (the queue renders it again or, at the limit,
+		// records why it stopped): its stored diff looks current, so only the
+		// staleness backstop would queue it, and a zero refresh interval turns that
+		// off. A hidden PR keeps its retry until the filter admits it; queuing the
+		// PR any other way uses it up (see queue.enqueue).
 		nowAllowed := known && prev.Hidden && allowed
 		retargeted := known && prev.PR.BaseRef != pr.BaseRef
-		if allowed && (!known || reopened || prev.PR.HeadSHA != pr.HeadSHA || retargeted || nowAllowed) {
+		retry := allowed && s.store.takeStartupRetry(pr)
+		if allowed && (!known || reopened || prev.PR.HeadSHA != pr.HeadSHA || retargeted || nowAllowed || retry) {
 			reason := "head advanced"
 			switch {
 			case !known:
@@ -603,9 +612,12 @@ func (s *Server) refreshList(ctx context.Context) {
 				unhidden++
 			case prev.PR.HeadSHA != pr.HeadSHA:
 				advanced++
-			default:
+			case retargeted:
 				reason = "base retarget"
 				advanced++
+			default:
+				reason = "interrupted render"
+				retried++
 			}
 			s.log.Debug("queuing render", "pr", pr.Number, "reason", reason)
 			s.queue.enqueue(pr)
@@ -615,7 +627,7 @@ func (s *Server) refreshList(ctx context.Context) {
 	// One summary line per refresh, with counts, instead of one "queuing render"
 	// line per PR: at startup every PR is "new", which would be a burst of
 	// near-identical lines on a busy instance. The per-PR detail stays at debug.
-	s.log.Info("refresh listed", "prs", len(prs), "new", added, "advanced", advanced, "unhidden", unhidden)
+	s.log.Info("refresh listed", "prs", len(prs), "new", added, "advanced", advanced, "unhidden", unhidden, "retried", retried)
 	s.refreshChecks(ctx, prs)
 }
 

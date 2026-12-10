@@ -87,8 +87,12 @@ func newQueue(
 }
 
 // enqueue schedules a diff for pr, coalescing with any in-flight job for the
-// same PR number.
+// same PR number. Whatever head it renders, the scheduled render stands in for
+// the PR's startup retry (see store.takeStartupRetry): the retry is dropped
+// before the PR is in flight, so a list can't also take it and queue one more
+// render behind it.
 func (q *queue) enqueue(pr api.PR) {
+	q.store.dropStartupRetry(pr.Number)
 	// Which PRs reach the queue is decided upstream by the CEL PR filter
 	// (config.PRFilterExpr) — forks are excluded by default and only tracked when
 	// an operator's expression admits them. So whatever arrives here renders.
@@ -293,6 +297,14 @@ func (q *queue) run(pr api.PR) {
 		q.mu.Unlock()
 		return
 	}
+}
+
+// holds reports whether a render of PR number is queued or running.
+func (q *queue) holds(number int) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, ok := q.inflight[number]
+	return ok
 }
 
 // clear drops a PR from the in-flight set (used when shutdown pre-empts it).
