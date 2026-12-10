@@ -162,6 +162,11 @@ func TestNew_RefusesStateDirInUse(t *testing.T) {
 	if _, err := New(cfg, &fakeProvider{}, okEngine(), ui, discardLog()); !errors.Is(err, persist.ErrStateDirInUse) {
 		t.Fatalf("second New = %v, want ErrStateDirInUse", err)
 	}
+	// Checked after the second New, which also keeps the first server
+	// reachable until then: collected, its lock file would close and let go.
+	if !first.stateLock.Locked() || first.store.persist == nil {
+		t.Error("the first server must keep its lock and its persistence")
+	}
 }
 
 func newTestServer(t *testing.T, cfg *config.Config, prov *fakeProvider, eng Engine) *Server {
