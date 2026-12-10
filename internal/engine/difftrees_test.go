@@ -53,10 +53,9 @@ func write(t *testing.T, tree, path, content string) {
 	}
 }
 
-// entryParent labels the batch of flate's internal entry Kustomization (the
-// cluster path, root): flate gives it the namespace "\x00", which parentLabel
-// keeps verbatim.
-const entryParent = "Kustomization \x00/root"
+// entryParent labels the batch of flate's internal entry Kustomization: the
+// cluster path, root, behind "./" (see parentLabel).
+const entryParent = "Kustomization ./root"
 
 // TestDiffTrees drives the real render path (flate RenderTrees, the paired
 // selection, withholding, pairing, diff.Render and the engine cautions)
@@ -352,6 +351,108 @@ func TestDiffTrees(t *testing.T) {
 			}
 			if got.Routine {
 				t.Error("no fixture case is a routine image/chart-version bump")
+			}
+		})
+	}
+}
+
+// TestDiffTreesEntryParent renders flate's entry at clusters/prod beside a
+// real Kustomization prod in namespace clusters with prune: false, the one
+// parent whose "namespace/name" matches the entry's path. A removal from the
+// entry's own output stays under the entry, so the real Kustomization's
+// prune: false raises not-pruned for its own removals only. No t.Parallel:
+// RenderTrees sets flate's process-wide egress guard.
+func TestDiffTreesEntryParent(t *testing.T) {
+	const flux = "apiVersion: source.toolkit.fluxcd.io/v1\nkind: GitRepository\n" +
+		"metadata:\n  name: flux-system\n  namespace: flux-system\n" +
+		"spec:\n  url: https://example.test/cluster.git\n  ref:\n    branch: main\n---\n" +
+		"apiVersion: kustomize.toolkit.fluxcd.io/v1\nkind: Kustomization\n" +
+		"metadata:\n  name: prod\n  namespace: clusters\n" +
+		"spec:\n  interval: 10m\n  path: ./app\n  prune: false\n" +
+		"  sourceRef:\n    kind: GitRepository\n    name: flux-system\n    namespace: flux-system\n"
+	configMap := func(name string) string {
+		return "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: " + name + "\n  namespace: default\ndata:\n  a: \"1\"\n"
+	}
+	// tree writes the cluster: the entry holds flux.yaml and, when entryCM is
+	// set, ConfigMap entry-cm; the real Kustomization prod renders app, which
+	// holds ConfigMap kept and, when appCM is set, ConfigMap app-cm.
+	tree := func(entryCM, appCM bool) string {
+		dir := t.TempDir()
+		entryResources, appResources := "flux.yaml", "kept.yaml"
+		if entryCM {
+			entryResources += ", entry-cm.yaml"
+		}
+		if appCM {
+			appResources += ", app-cm.yaml"
+		}
+		write(t, dir, "clusters/prod/kustomization.yaml", "resources: ["+entryResources+"]\n")
+		write(t, dir, "clusters/prod/flux.yaml", flux)
+		write(t, dir, "clusters/prod/entry-cm.yaml", configMap("entry-cm"))
+		write(t, dir, "app/kustomization.yaml", "resources: ["+appResources+"]\n")
+		write(t, dir, "app/kept.yaml", configMap("kept"))
+		write(t, dir, "app/app-cm.yaml", configMap("app-cm"))
+		return dir
+	}
+	const (
+		entryRemoval = "removed ConfigMap default/entry-cm < Kustomization ./clusters/prod"
+		appRemoval   = "removed ConfigMap default/app-cm < Kustomization clusters/prod"
+	)
+
+	cases := []struct {
+		name         string
+		appCMRemoved bool
+		changes      []string // "status Kind ns/name < parent"
+		notPruned    string   // the not-pruned detail's prefix; empty when none is raised
+	}{
+		{
+			name:    "the entry loses a resource",
+			changes: []string{entryRemoval},
+		},
+		{
+			name:         "both lose a resource",
+			appCMRemoved: true,
+			changes:      []string{appRemoval, entryRemoval},
+			notPruned:    "1 removed resource under Kustomization clusters/prod,",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, head := tree(true, true), tree(false, !tc.appCMRemoved)
+			e := &flateEngine{
+				clusterPath: "clusters/prod",
+				selfURLs:    []string{"https://example.test/cluster.git"},
+				cacheDir:    t.TempDir(),
+				concurrency: 4,
+				kubeVersion: "v1.34.0",
+			}
+			got, err := e.diffTrees(t.Context(), base, head, api.PR{Number: 1, HeadSHA: "x"})
+			if err != nil {
+				t.Fatalf("diffTrees: %v", err)
+			}
+
+			changes := make([]string, 0, len(got.Resources))
+			for _, r := range got.Resources {
+				changes = append(changes, r.Status+" "+r.Kind+" "+r.Name+" < "+r.Parent)
+			}
+			slices.Sort(changes)
+			if !slices.Equal(changes, tc.changes) {
+				t.Errorf("changes = %q, want %q", changes, tc.changes)
+			}
+
+			var notPruned []api.Warning
+			for _, w := range got.Warnings {
+				if w.Rule == "not-pruned" {
+					notPruned = append(notPruned, w)
+				}
+			}
+			switch {
+			case tc.notPruned == "" && len(notPruned) > 0:
+				t.Errorf("not-pruned = %+v, want none", notPruned)
+			case tc.notPruned != "" && (len(notPruned) != 1 || !strings.HasPrefix(notPruned[0].Detail, tc.notPruned)):
+				t.Errorf("not-pruned = %+v, want one starting %q", notPruned, tc.notPruned)
+			}
+			if len(got.Warnings) != len(notPruned) {
+				t.Errorf("warnings = %+v, want only not-pruned", got.Warnings)
 			}
 		})
 	}

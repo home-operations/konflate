@@ -901,8 +901,21 @@ func renderFailures(base, head map[manifest.NamedResource]orchestrator.StatusInf
 	return out
 }
 
+// parentLabel labels a producing parent "Kind namespace/name". It is the
+// parent's identity wherever its changes and facts are grouped, so two parents
+// must never share one. flate's internal entry Kustomization, the cluster path
+// itself, carries a placeholder namespace that NamespacedName leaves out; its
+// label puts "./" before the path ("Kustomization ./kubernetes/flux/cluster").
+// No real "namespace/name" starts with "./", since a namespace the API server
+// accepts starts with a letter or digit; without it, an entry at clusters/prod
+// would share the label of a Kustomization prod in namespace clusters. The
+// repo root, ".", is no valid object name and stays as it is.
 func parentLabel(nr manifest.NamedResource) string {
-	return nr.Kind + " " + nsName(nr.Namespace, nr.Name)
+	name := nr.NamespacedName()
+	if nr.Namespace != "" && name == nr.Name && name != "." {
+		name = "./" + name
+	}
+	return nr.Kind + " " + name
 }
 
 func resourceLabel(c diff.Change) string {
