@@ -390,6 +390,143 @@ func TestQueue_CancelledRenderKeepsStreak(t *testing.T) {
 	}
 }
 
+// gatedRenders is a diff func whose renders block until released, one release
+// per render, reporting each start on started.
+type gatedRenders struct {
+	started chan int
+	release map[int]chan struct{}
+}
+
+func newGatedRenders(prs ...int) *gatedRenders {
+	g := &gatedRenders{started: make(chan int, 10), release: map[int]chan struct{}{}}
+	for _, n := range prs {
+		g.release[n] = make(chan struct{})
+	}
+	return g
+}
+
+func (g *gatedRenders) diff(_ context.Context, pr api.PR) (api.DiffResult, error) {
+	g.started <- pr.Number
+	<-g.release[pr.Number]
+	return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
+}
+
+// expectStarts fails unless the given renders start, in any order.
+func (g *gatedRenders) expectStarts(t *testing.T, want ...int) {
+	t.Helper()
+	got := map[int]int{}
+	for range want {
+		select {
+		case n := <-g.started:
+			got[n]++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("renders started %v, want %v", got, want)
+		}
+	}
+	for _, n := range want {
+		if got[n]--; got[n] < 0 {
+			t.Fatalf("render %d started an unexpected number of times; want %v", n, want)
+		}
+	}
+}
+
+// expectNoStart fails if a render starts within a short window.
+func (g *gatedRenders) expectNoStart(t *testing.T, why string) {
+	t.Helper()
+	select {
+	case n := <-g.started:
+		t.Fatalf("render %d started: %s", n, why)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestQueue_InterruptedRenderRunsAlone verifies a retry of an interrupted PR
+// renders with nothing beside it: it waits for the routine render in flight,
+// and a routine render enqueued meanwhile waits for it, although free worker
+// slots remain. A PR whose other head was interrupted renders alone too.
+func TestQueue_InterruptedRenderRunsAlone(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		mark persist.RenderMark
+	}{
+		{"an interrupted head", persist.RenderMark{HeadSHA: "a", Interrupted: 1}},
+		{"another interrupted head of the PR", persist.RenderMark{HeadSHA: "old", Interrupted: renderInterruptedMax}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGatedRenders(1, 2, 3)
+			st := newStore()
+			for n := range g.release {
+				st.upsertPR(api.PR{Number: n, HeadSHA: "a"}, false)
+			}
+			st.renders[1] = tc.mark
+			q := newQueue(context.Background(), g.diff, st, nil, nil, newMetrics(), discardLog(), 3, st.sweeping, nil)
+
+			q.enqueue(api.PR{Number: 2, HeadSHA: "a"}) // routine
+			g.expectStarts(t, 2)
+			q.enqueue(api.PR{Number: 1, HeadSHA: "a"}) // the interrupted retry
+			g.expectNoStart(t, "the retry must wait for the routine render in flight")
+			g.release[2] <- struct{}{}
+			g.expectStarts(t, 1)
+			q.enqueue(api.PR{Number: 3, HeadSHA: "a"}) // routine, enqueued during the retry
+			g.expectNoStart(t, "a routine render must wait for the retry")
+			g.release[1] <- struct{}{}
+			g.expectStarts(t, 3)
+			g.release[3] <- struct{}{}
+			q.wait()
+		})
+	}
+}
+
+// TestQueue_StoppedHeadDoesNotWait verifies a head the queue stopped rendering
+// fails at once: it renders nothing, so it neither waits for the renders in
+// flight nor holds up the next ones.
+func TestQueue_StoppedHeadDoesNotWait(t *testing.T) {
+	t.Parallel()
+	g := newGatedRenders(2)
+	st := newStore()
+	st.upsertPR(api.PR{Number: 1, HeadSHA: "a"}, false)
+	st.upsertPR(api.PR{Number: 2, HeadSHA: "a"}, false)
+	st.renders[1] = persist.RenderMark{HeadSHA: "a", Interrupted: renderInterruptedMax}
+	q := newQueue(context.Background(), g.diff, st, nil, nil, newMetrics(), discardLog(), 2, st.sweeping, nil)
+
+	q.enqueue(api.PR{Number: 2, HeadSHA: "a"}) // routine, in flight
+	g.expectStarts(t, 2)
+	q.enqueue(api.PR{Number: 1, HeadSHA: "a"})
+	waitTerminal(t, st, 1) // fails while PR 2 still renders
+	if env, _ := st.get(1); env.Status != api.JobError {
+		t.Errorf("stopped head status = %s, want error", env.Status)
+	}
+	g.release[2] <- struct{}{}
+	q.wait()
+}
+
+// TestQueue_TrailingRenderAfterRetryIsRoutine verifies a re-render coalesced
+// into an interrupted PR's run renders beside others once the retry has
+// finished: the retry ended the head's streak.
+func TestQueue_TrailingRenderAfterRetryIsRoutine(t *testing.T) {
+	t.Parallel()
+	g := newGatedRenders(1, 2)
+	st := newStore()
+	st.upsertPR(api.PR{Number: 1, HeadSHA: "a"}, false)
+	st.upsertPR(api.PR{Number: 2, HeadSHA: "a"}, false)
+	st.renders[1] = persist.RenderMark{HeadSHA: "a", Interrupted: 1}
+	q := newQueue(context.Background(), g.diff, st, nil, nil, newMetrics(), discardLog(), 2, st.sweeping, nil)
+
+	q.enqueue(api.PR{Number: 1, HeadSHA: "a"}) // the retry, alone
+	g.expectStarts(t, 1)
+	q.enqueue(api.PR{Number: 1, HeadSHA: "a"}) // coalesces into the run
+	q.enqueue(api.PR{Number: 2, HeadSHA: "a"}) // routine
+	g.expectNoStart(t, "a routine render must wait for the retry")
+	g.release[1] <- struct{}{}
+	g.expectStarts(t, 1, 2) // the trailing render and the routine one, together
+	g.release[1] <- struct{}{}
+	g.release[2] <- struct{}{}
+	q.wait()
+}
+
 // TestQueue_StoppedHeadRunHoldsToken verifies a run that starts on a stopped
 // head holds the sweep token although that head never renders: a newer head
 // coalesced into the run renders in it, and must not overlap another sweeping

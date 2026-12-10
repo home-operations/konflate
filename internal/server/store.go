@@ -121,23 +121,43 @@ func (s *store) loadFrom(p *persist.Store, log *slog.Logger) {
 	}
 
 	// A render still marked running was cut short when the last process exited
-	// mid-render, most likely out of memory.
+	// mid-render, most likely out of memory, whatever else the state dir says.
+	// After a clean exit (a graceful restart, such as one that gives konflate
+	// more memory), a head the queue stopped rendering gets one more try (see
+	// renderInterruptedMax).
+	clean := p.TakeCleanExit()
 	s.rendersMu.Lock()
 	defer s.rendersMu.Unlock()
 	s.renders = p.LoadRenders()
-	cut := false
+	changed := false
 	for number, mark := range s.renders {
-		if !mark.Running {
+		switch {
+		case mark.Running:
+			mark.Running, mark.Interrupted = false, mark.Interrupted+1
+			log.Warn("a render was cut short by konflate exiting",
+				"pr", number, "head", mark.HeadSHA, "interrupted", mark.Interrupted)
+		case clean && mark.Interrupted >= renderInterruptedMax:
+			mark.Interrupted = renderInterruptedMax - 1
+			log.Info("a graceful restart gives a stopped head one more try", "pr", number, "head", mark.HeadSHA)
+		default:
 			continue
 		}
-		mark.Running, mark.Interrupted = false, mark.Interrupted+1
 		s.renders[number] = mark
-		cut = true
-		log.Warn("a render was cut short by konflate exiting",
-			"pr", number, "head", mark.HeadSHA, "interrupted", mark.Interrupted)
+		changed = true
 	}
-	if cut {
+	if changed {
 		s.saveRendersLocked()
+	}
+}
+
+// markCleanExit records that this process is exiting with every render
+// finished or cancelled (see loadFrom). A no-op when durability is disabled.
+func (s *store) markCleanExit() {
+	if s.persist == nil {
+		return
+	}
+	if err := s.persist.MarkCleanExit(); err != nil && s.log != nil {
+		s.log.Warn("persist clean exit", "error", err)
 	}
 }
 
@@ -627,9 +647,10 @@ const sweepingRenderedMin = 10
 // may cut short before the queue stops rendering that head. A render too big
 // for the pod on its own dies whether or not it is serialized, so without a
 // limit it would take the pod down on every retry. Every render in flight when
-// the process exits counts, so a head that fits alone can reach the limit
-// beside routine renders. A new commit or a forced re-render (see
-// retryInterrupted) retries it.
+// the process exits counts, but a retry renders alone (see queue.run), so only
+// a head's first interruption can be one it shared. A new commit, a forced
+// re-render (see retryInterrupted) or a graceful restart (see loadFrom)
+// retries it.
 const renderInterruptedMax = 3
 
 // sweeping classifies pr's next render. A PR one of whose renders a process

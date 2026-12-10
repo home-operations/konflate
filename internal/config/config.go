@@ -248,7 +248,8 @@ type Config struct {
 
 	// StateDir is where konflate persists its rendered diffs (one zstd-compressed
 	// JSON per PR) so the store survives restarts, plus the render ledger
-	// (renders.json) that spots renders a process exit cut short. Derived as
+	// (renders.json) that spots renders a process exit cut short and a
+	// clean-exit record (clean-exit) of the last graceful shutdown. Derived as
 	// <RepoCacheDir>/state in [Load] — it rides on the same volume as the source
 	// cache, so persistence is automatic once that volume is durable, and there
 	// is no separate knob. It sits beside flate's cache entries.

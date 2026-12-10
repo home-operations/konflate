@@ -7,10 +7,11 @@
 // empties it).
 //
 // One file per PR, named "<number>.json.zst", plus the render ledger
-// (renders.json, see RenderMark). Writes are atomic (temp file + rename) so a
-// crash mid-write can't leave a torn record, and Load skips any file it can't
-// read rather than failing startup. zstd (over gzip) buys a
-// better ratio on the highlight-HTML payload and markedly faster decompression,
+// (renders.json, see RenderMark) and a clean-exit record (see MarkCleanExit).
+// Writes are atomic (temp file + rename) so a crash mid-write can't leave a
+// torn record, and Load skips any file it can't read rather than failing
+// startup. zstd (over gzip) buys a better ratio on the highlight-HTML payload
+// and markedly faster decompression,
 // which is what dominates startup; klauspost/compress is already in the module
 // graph, so it costs nothing extra.
 package persist

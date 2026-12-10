@@ -166,6 +166,39 @@ func TestStore_InterruptedRenders(t *testing.T) {
 			pr: a,
 		},
 		{"a removed PR drops its entry", func(r *restarts) { exits(a, 1)(r); r.s.upsertPR(a, false); r.s.remove(1) }, a, 0, false, false},
+		{"a crash is not a clean exit", func(r *restarts) { exits(a, renderInterruptedMax)(r); r.restart() }, a, renderInterruptedMax, true, true},
+		{
+			name:            "a graceful restart gives a stopped head one more try",
+			history:         func(r *restarts) { exits(a, renderInterruptedMax)(r); r.s.markCleanExit(); r.restart() },
+			pr:              a,
+			wantInterrupted: renderInterruptedMax - 1, wantSweeping: true, wantMark: true,
+		},
+		{
+			// The extra try dies too; a restart after that is no clean exit.
+			name: "a clean exit counts once",
+			history: func(r *restarts) {
+				exits(a, renderInterruptedMax)(r)
+				r.s.markCleanExit()
+				r.restart()
+				exits(a, 1)(r)
+				r.restart()
+			},
+			pr:              a,
+			wantInterrupted: renderInterruptedMax, wantSweeping: true, wantMark: true,
+		},
+		{
+			name:            "a running mark counts despite a clean-exit record",
+			history:         func(r *restarts) { exits(a, 1)(r); r.s.startRender(a); r.s.markCleanExit(); r.restart() },
+			pr:              a,
+			wantInterrupted: 2, wantSweeping: true, wantMark: true,
+		},
+		{
+			name:            "a crash after the extra try stops the head again",
+			history:         func(r *restarts) { exits(a, renderInterruptedMax)(r); r.s.markCleanExit(); r.restart(); exits(a, 1)(r) },
+			pr:              a,
+			wantInterrupted: renderInterruptedMax, wantSweeping: true, wantMark: true,
+		},
+		{"a clean exit leaves a head under the limit alone", func(r *restarts) { exits(a, 1)(r); r.s.markCleanExit(); r.restart() }, a, 1, true, true},
 		{
 			// A PR merged mid-render whose process then exits keeps a streak
 			// on its closed job until pruning drops it.

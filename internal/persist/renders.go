@@ -46,6 +46,28 @@ func (s *Store) LoadRenders() map[int]RenderMark {
 	return marks
 }
 
+// cleanExitFile records that the last process exited after draining its
+// renders, so its marks describe no render cut short by a crash.
+const cleanExitFile = "clean-exit"
+
+// MarkCleanExit records a clean exit; call it once every render has finished
+// or been cancelled. It takes no context: it runs during shutdown, after the
+// context is already cancelled.
+func (s *Store) MarkCleanExit() error {
+	if err := os.WriteFile(filepath.Join(s.dir, cleanExitFile), nil, 0o644); err != nil {
+		return fmt.Errorf("persist: record clean exit: %w", err)
+	}
+	return nil
+}
+
+// TakeCleanExit reports whether the last process recorded a clean exit, and
+// removes the record, so a later crash is not mistaken for one. Any failure
+// reads as no clean exit. Like LoadRenders, it takes no context: it runs once
+// at startup, before there is anything to cancel.
+func (s *Store) TakeCleanExit() bool {
+	return os.Remove(filepath.Join(s.dir, cleanExitFile)) == nil
+}
+
 // SaveRenders writes the render ledger atomically, like Save. Like Save, it
 // takes no context: it is a small local write that has to land for the ledger
 // to stay true.

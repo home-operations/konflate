@@ -56,7 +56,11 @@ type queue struct {
 	ctx        context.Context // cancelled on shutdown; threaded into every diff
 	sem        chan struct{}
 	sweepToken chan struct{} // capacity 1: at most one sweeping render in flight
-	wg         sync.WaitGroup
+	// gate is held shared by every render and exclusively by an interrupted
+	// PR's retry (see run). A waiting writer holds back renders that ask after
+	// it, so the retry waits only for the renders already in flight.
+	gate sync.RWMutex
+	wg   sync.WaitGroup
 
 	mu       sync.Mutex
 	closing  bool // set by wait() during shutdown; a closing queue accepts no new work
@@ -135,8 +139,8 @@ func (q *queue) run(pr api.PR) {
 	// with the parents a render runs, not the PR count: a batch of repo-wide
 	// Flux bumps stacked into every worker slot has a combined live heap no
 	// GOMEMLIMIT pressure can compress and OOMs the pod, while the same renders
-	// one at a time fit fine. Routine renders keep the full slot count
-	// throughout.
+	// one at a time fit fine. Routine renders keep the full slot count beside a
+	// sweeping render; only an interrupted PR's retry renders alone (see gate).
 	//
 	// The token is taken BEFORE a worker slot: a sweeping render waiting its turn
 	// queues outside the worker pool, leaving every slot to routine renders.
@@ -177,12 +181,25 @@ func (q *queue) run(pr api.PR) {
 		var err error
 		start := time.Now()
 		rendered := false
-		if n, _ := q.store.interruptions(pr); n >= renderInterruptedMax {
+		releaseGate := func() {}
+		if n, otherHead := q.store.interruptions(pr); n >= renderInterruptedMax {
 			// Goes through the ordinary failure path below: an earlier diff is
 			// kept, otherwise the error is reported.
 			err = fmt.Errorf("stopped rendering %.12s after %d interrupted renders (likely out of memory); push a new commit to retry",
 				pr.HeadSHA, n)
 		} else {
+			// A PR one of whose renders a process exit cut short renders alone,
+			// decided for each render: if the process dies again, nothing beside
+			// it is to blame, and a head that fits on its own isn't stopped for
+			// what ran next to it. The gate is held until the outcome is stored.
+			if n > 0 || otherHead {
+				q.gate.Lock()
+				releaseGate = q.gate.Unlock
+				q.log.Info("rendering an interrupted PR alone", "pr", pr.Number, "head", pr.HeadSHA, "interrupted", n)
+			} else {
+				q.gate.RLock()
+				releaseGate = q.gate.RUnlock
+			}
 			q.store.setStatus(pr, api.JobRunning)
 			q.emit(pr.Number, api.JobRunning, "")
 			q.log.Debug("rendering diff", "pr", pr.Number, "head", pr.HeadSHA)
@@ -213,6 +230,7 @@ func (q *queue) run(pr api.PR) {
 			q.metrics.diffTotal.WithLabelValues("canceled").Inc()
 			q.log.Debug("diff render canceled (shutting down)", "pr", pr.Number)
 			q.store.finishRender(pr, true)
+			releaseGate()
 			q.clear(pr.Number)
 			return
 		case err != nil:
@@ -261,6 +279,7 @@ func (q *queue) run(pr api.PR) {
 		if rendered {
 			q.store.finishRender(pr, false)
 		}
+		releaseGate()
 
 		q.mu.Lock()
 		if next, ok := q.pending[pr.Number]; ok {

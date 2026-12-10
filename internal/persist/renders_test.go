@@ -74,3 +74,22 @@ func TestLoadIgnoresRenderLedger(t *testing.T) {
 		t.Fatalf("Load = %+v, logged %q; want only PR #1 and nothing logged", got, logged.String())
 	}
 }
+
+// TestCleanExit covers the clean-exit record: it is read once, so a crash after
+// a clean start is not mistaken for another clean exit.
+func TestCleanExit(t *testing.T) {
+	t.Parallel()
+	p := newTestStore(t)
+	if p.TakeCleanExit() {
+		t.Fatal("a state dir with no record must not read as a clean exit")
+	}
+	if err := p.MarkCleanExit(); err != nil {
+		t.Fatalf("MarkCleanExit: %v", err)
+	}
+	if !p.TakeCleanExit() {
+		t.Fatal("a recorded clean exit must read as one")
+	}
+	if p.TakeCleanExit() {
+		t.Fatal("a clean exit must be read only once")
+	}
+}
