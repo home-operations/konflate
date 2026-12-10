@@ -69,45 +69,56 @@ type memoryStallWatch struct {
 	inFlight  func() []int // the PRs rendering or queued, for the log line
 	exit      func(code int)
 	log       *slog.Logger
+
+	since   time.Time // when the current stall was first read; zero outside one
+	failing bool      // the last read failed
 }
 
-// run reads the pressure every w.every until ctx ends, and exits once it has
-// stayed at or above w.threshold for w.sustain. A failed read counts as no
-// stall: it logs the first failure of a run of them and keeps watching.
+// run reads the pressure every w.every until ctx ends, and exits once check
+// reports a stall that has lasted.
 func (w *memoryStallWatch) run(ctx context.Context) {
 	ticker := time.NewTicker(w.every)
 	defer ticker.Stop()
-	var since time.Time
-	failing := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-		}
-		full, err := readMemoryStall(w.path)
-		if err != nil {
-			if !failing {
-				w.log.Warn("memory stall watch can't read the pressure", "error", err)
+		case now := <-ticker.C:
+			if w.check(now) {
+				w.exit(1)
+				return
 			}
-			failing, since = true, time.Time{}
-			continue
-		}
-		failing = false
-		if full < w.threshold {
-			since = time.Time{}
-			continue
-		}
-		if since.IsZero() {
-			since = time.Now()
-		}
-		if stalled := time.Since(since); stalled >= w.sustain {
-			w.log.Error("konflate is stalled on memory; exiting so it restarts",
-				"psi_full_avg10", full, "stalled", stalled.Round(time.Second), "in_flight", w.inFlight())
-			w.exit(1)
-			return
 		}
 	}
+}
+
+// check reads the pressure once, at now, and reports whether it has stayed at
+// or above w.threshold for w.sustain. A failed read counts as no stall: it
+// logs the first failure of a run of them.
+func (w *memoryStallWatch) check(now time.Time) bool {
+	full, err := readMemoryStall(w.path)
+	if err != nil {
+		if !w.failing {
+			w.log.Warn("memory stall watch can't read the pressure", "error", err)
+		}
+		w.failing, w.since = true, time.Time{}
+		return false
+	}
+	w.failing = false
+	if full < w.threshold {
+		w.since = time.Time{}
+		return false
+	}
+	if w.since.IsZero() {
+		w.since = now
+	}
+	stalled := now.Sub(w.since)
+	if stalled < w.sustain {
+		return false
+	}
+	w.log.Error("konflate is stalled on memory; exiting so it restarts",
+		"psi_full_avg10", full, "stalled", stalled.Round(time.Second), "in_flight", w.inFlight())
+	return true
 }
 
 // memoryPressurePath returns the memory.pressure file, under the cgroupfs
