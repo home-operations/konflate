@@ -76,7 +76,10 @@ func run() error {
 		return fmt.Errorf("git credential: %w", err)
 	}
 
-	srv := server.New(cfg, prov, engine.New(cfg, gitToken), web.FS(), logger)
+	srv, err := server.New(cfg, prov, engine.New(cfg, gitToken), web.FS(), logger)
+	if err != nil {
+		return err
+	}
 	srv.Version = version // surfaced at /api/meta for the UI footer
 
 	// Graceful shutdown on the usual termination signals. SIGQUIT is deliberately

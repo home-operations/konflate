@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -143,10 +144,38 @@ func ghCfg(token string) *config.Config {
 	}
 }
 
+// TestNew_RefusesStateDirInUse verifies a second konflate on the same state dir
+// fails to start instead of overwriting the first one's records, while the
+// first keeps its persistence.
+func TestNew_RefusesStateDirInUse(t *testing.T) {
+	t.Parallel()
+	cfg := ghCfg("tok")
+	cfg.StateDir = t.TempDir()
+	ui := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<!doctype html><title>konflate</title>")}}
+	first, err := New(cfg, &fakeProvider{}, okEngine(), ui, discardLog())
+	if err != nil {
+		t.Fatalf("first New: %v", err)
+	}
+	if first.store.persist == nil {
+		t.Fatal("the first server must persist to the state dir")
+	}
+	if _, err := New(cfg, &fakeProvider{}, okEngine(), ui, discardLog()); !errors.Is(err, persist.ErrStateDirInUse) {
+		t.Fatalf("second New = %v, want ErrStateDirInUse", err)
+	}
+	// Checked after the second New, which also keeps the first server
+	// reachable until then: collected, its lock file would close and let go.
+	if !first.stateLock.Locked() || first.store.persist == nil {
+		t.Error("the first server must keep its lock and its persistence")
+	}
+}
+
 func newTestServer(t *testing.T, cfg *config.Config, prov *fakeProvider, eng Engine) *Server {
 	t.Helper()
 	ui := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<!doctype html><title>konflate</title>")}}
-	s := New(cfg, prov, eng, ui, discardLog())
+	s, err := New(cfg, prov, eng, ui, discardLog())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
 	s.runCtx = t.Context()
 	s.queue = newQueue(s.runCtx, s.engine.Diff, s.store, s.hub.broadcast, s.reconcileHeadGone, s.metrics, s.log, cfg.MaxDiffConcurrency, s.store.sweeping, nil)
 	return s
@@ -1471,7 +1500,10 @@ func TestServer_BasePathRouting(t *testing.T) {
 		"index.html":           &fstest.MapFile{Data: []byte("<!doctype html><title>konflate</title>")},
 		"assets/app-9f8e7d.js": &fstest.MapFile{Data: []byte("console.log(1)")},
 	}
-	s := New(cfg, &fakeProvider{}, okEngine(), ui, discardLog())
+	s, err := New(cfg, &fakeProvider{}, okEngine(), ui, discardLog())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
 	h := s.mainHandler()
 
 	// Routes live under the configured prefix.
