@@ -29,12 +29,9 @@ func TestStore_SetStatusDoesNotResurrectRemovedPR(t *testing.T) {
 	}
 }
 
-// TestStore_Sweeping covers the blast-radius classification the queue's sweep
-// token keys on: unknown-cost PRs (never rendered) read as routine, a render
-// that touched a couple of parents stays routine, and one that fanned out to
-// many parents — via rendered changes, render failures (a Flux bump failing
-// every app), withheld parents (a broken entry chain), or a combination —
-// reads as sweeping.
+// TestStore_Sweeping covers the classification the queue's sweep token keys
+// on: unknown-cost PRs (never rendered) read as routine, and a rendered PR is
+// classified by the parents its last render ran, whatever its diff shows.
 func TestStore_Sweeping(t *testing.T) {
 	t.Parallel()
 	st := newStore()
@@ -48,37 +45,28 @@ func TestStore_Sweeping(t *testing.T) {
 		t.Fatal("a never-rendered PR must classify as routine (cost unknown)")
 	}
 
-	st.setResult(1, api.DiffResult{Impact: api.Impact{Parents: 2}})
-	if st.sweeping(pr) {
-		t.Fatal("a two-parent render must classify as routine")
+	cases := []struct {
+		name   string
+		result api.DiffResult
+		want   bool
+	}{
+		{"a one-app render", api.DiffResult{Impact: api.Impact{Parents: 2}, RenderedParents: 5}, false},
+		{"just under the threshold", api.DiffResult{RenderedParents: sweepingRenderedMin - 1}, false},
+		{"at the threshold", api.DiffResult{RenderedParents: sweepingRenderedMin}, true},
+		// Every change sits under the one parent that emits the apps'
+		// Kustomizations, while every app re-renders.
+		{"a whole-cluster render with one changed parent", api.DiffResult{Impact: api.Impact{Parents: 1}, RenderedParents: 180}, true},
+		// Failures say how far a failure spread, not what the render ran: the
+		// parents blocked behind a broken entry Kustomization never ran.
+		{"a broken entry chain that ran little", api.DiffResult{Failures: make([]api.RenderFailure, sweepingRenderedMin), RenderedParents: 2}, false},
 	}
-
-	st.setResult(1, api.DiffResult{Impact: api.Impact{Parents: sweepingBlastMin}})
-	if !st.sweeping(pr) {
-		t.Fatalf("a %d-parent render must classify as sweeping", sweepingBlastMin)
-	}
-
-	// A repo-wide bump that fails every app renders no changes at all — the
-	// failures alone must carry the classification.
-	st.setResult(1, api.DiffResult{Failures: make([]api.RenderFailure, sweepingBlastMin)})
-	if !st.sweeping(pr) {
-		t.Fatal("render failures must count toward the blast radius")
-	}
-
-	// Changed and failed parents are disjoint sets; their sum classifies.
-	st.setResult(1, api.DiffResult{
-		Impact:   api.Impact{Parents: sweepingBlastMin / 2},
-		Failures: make([]api.RenderFailure, sweepingBlastMin-sweepingBlastMin/2),
-	})
-	if !st.sweeping(pr) {
-		t.Fatal("changed + failed parents must classify together")
-	}
-
-	// A broken entry chain fails one Kustomization on head and withholds the
-	// output of every app under it: the withheld parents carry the fan-out.
-	st.setResult(1, api.DiffResult{Failures: make([]api.RenderFailure, 1), Withheld: sweepingBlastMin - 1})
-	if !st.sweeping(pr) {
-		t.Fatal("withheld parents must count toward the blast radius")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st.setResult(1, tc.result)
+			if got := st.sweeping(pr); got != tc.want {
+				t.Errorf("sweeping = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

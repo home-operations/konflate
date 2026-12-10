@@ -233,6 +233,7 @@ func (e *flateEngine) diffTrees(ctx context.Context, baseDir, headDir string, pr
 		return api.DiffResult{}, err
 	}
 	result.Withheld = withheldCount(withheld, unchanged, base, head, failures)
+	result.RenderedParents = renderedParents(base, head)
 
 	// The engine-derived cautions come from the flate run itself, which only
 	// the engine holds: suspended or skipped parents whose output is withheld,

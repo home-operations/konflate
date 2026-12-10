@@ -74,10 +74,17 @@ type store struct {
 	// save/del helpers may touch them after releasing s.mu.
 	persist *persist.Store
 	log     *slog.Logger
+
+	// renders is the render ledger (see persist.RenderMark): the renders in
+	// flight, and the heads whose renders a process exit cut short. rendersMu
+	// guards it and is held across each write, so the file never steps back to
+	// an older state. Never take mu while holding rendersMu.
+	rendersMu sync.Mutex
+	renders   map[int]persist.RenderMark
 }
 
 func newStore() *store {
-	return &store{now: time.Now, jobs: map[int]*job{}}
+	return &store{now: time.Now, jobs: map[int]*job{}, renders: map[int]persist.RenderMark{}}
 }
 
 // loadFrom attaches a persistence store and restores the records it holds into
@@ -111,6 +118,46 @@ func (s *store) loadFrom(p *persist.Store, log *slog.Logger) {
 		// re-render after a restart, then it stabilises, whereas the marshal is paid
 		// for the whole shelf on every boot (the load path is the cold-start cost).
 		s.jobs[rec.PR.Number] = j
+	}
+
+	// A render still marked running was cut short when the last process exited
+	// mid-render, most likely out of memory, whatever else the state dir says.
+	// After a clean exit (a graceful restart, such as one that gives konflate
+	// more memory), a head the queue stopped rendering gets one more try (see
+	// renderInterruptedMax).
+	clean := p.TakeCleanExit()
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	s.renders = p.LoadRenders()
+	changed := false
+	for number, mark := range s.renders {
+		switch {
+		case mark.Running:
+			mark.Running, mark.Interrupted = false, mark.Interrupted+1
+			log.Warn("a render was cut short by konflate exiting",
+				"pr", number, "head", mark.HeadSHA, "interrupted", mark.Interrupted)
+		case clean && mark.Interrupted >= renderInterruptedMax:
+			mark.Interrupted = renderInterruptedMax - 1
+			log.Info("a graceful restart gives a stopped head one more try", "pr", number, "head", mark.HeadSHA)
+		default:
+			continue
+		}
+		s.renders[number] = mark
+		changed = true
+	}
+	if changed {
+		s.saveRendersLocked()
+	}
+}
+
+// markCleanExit records that this process is exiting with every render
+// finished or cancelled (see loadFrom). A no-op when durability is disabled.
+func (s *store) markCleanExit() {
+	if s.persist == nil {
+		return
+	}
+	if err := s.persist.MarkCleanExit(); err != nil && s.log != nil {
+		s.log.Warn("persist clean exit", "error", err)
 	}
 }
 
@@ -169,6 +216,99 @@ func (s *store) del(number int) {
 	if err := s.persist.Delete(number); err != nil && s.log != nil {
 		s.log.Warn("persist delete", "pr", number, "error", err)
 	}
+}
+
+// saveRendersLocked writes the render ledger. Held under rendersMu, so writes
+// land in the order the ledger changed. A no-op when durability is disabled.
+func (s *store) saveRendersLocked() {
+	if s.persist == nil {
+		return
+	}
+	if err := s.persist.SaveRenders(s.renders); err != nil && s.log != nil {
+		s.log.Warn("persist render ledger", "error", err)
+	}
+}
+
+// startRender marks pr's render as running, so a process exit before
+// finishRender records it as cut short at the next start. A new head starts
+// a new streak.
+func (s *store) startRender(pr api.PR) {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	mark := s.renders[pr.Number]
+	if mark.HeadSHA != pr.HeadSHA {
+		mark = persist.RenderMark{HeadSHA: pr.HeadSHA}
+	}
+	mark.Running = true
+	s.renders[pr.Number] = mark
+	s.saveRendersLocked()
+}
+
+// finishRender clears pr's running mark. A render that reached an outcome,
+// success or failure, fit in the process, so it ends the head's streak; one a
+// shutdown cancelled keeps the streak without adding to it.
+func (s *store) finishRender(pr api.PR, cancelled bool) {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	mark, ok := s.renders[pr.Number]
+	if !ok {
+		return
+	}
+	if cancelled && mark.Interrupted > 0 {
+		mark.Running = false
+		s.renders[pr.Number] = mark
+	} else {
+		delete(s.renders, pr.Number)
+	}
+	s.saveRendersLocked()
+}
+
+// retryInterrupted gives a head the queue stopped rendering (see
+// renderInterruptedMax) one more try, still serialized: a forced re-render,
+// for one after konflate got more memory.
+func (s *store) retryInterrupted(number int) {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	mark, ok := s.renders[number]
+	if !ok || mark.Interrupted < renderInterruptedMax {
+		return
+	}
+	mark.Interrupted = renderInterruptedMax - 1
+	s.renders[number] = mark
+	s.saveRendersLocked()
+}
+
+// forgetRenders drops the ledger entry of a PR that left the open set. A render
+// still running keeps its mark, without a streak, until finishRender.
+func (s *store) forgetRenders(number int) {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	mark, ok := s.renders[number]
+	if !ok || (mark.Running && mark.Interrupted == 0) {
+		return
+	}
+	if mark.Running {
+		mark.Interrupted = 0
+		s.renders[number] = mark
+	} else {
+		delete(s.renders, number)
+	}
+	s.saveRendersLocked()
+}
+
+// interruptions is how many renders of pr's head in a row a process exit cut
+// short, and whether a render of another head of the PR was cut short.
+func (s *store) interruptions(pr api.PR) (n int, otherHead bool) {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	mark, ok := s.renders[pr.Number]
+	switch {
+	case !ok || mark.Interrupted == 0:
+		return 0, false
+	case mark.HeadSHA != pr.HeadSHA:
+		return 0, true
+	}
+	return mark.Interrupted, false
 }
 
 // upsertPR records (or refreshes) a PR's metadata. A PR seen for the first time
@@ -394,7 +534,10 @@ func (s *store) failRender(number int, msg string) (kept, changed bool) {
 	j.updated = s.now()
 	j.renderedAt = j.updated
 	if j.result != nil {
-		j.refreshErr = msg // keep result/signals and the existing status
+		// Keep result/signals; the job is ready on them again, whatever
+		// pending/running status this attempt set.
+		j.status = api.JobReady
+		j.refreshErr = msg
 		return true, changed
 	}
 	j.status = api.JobError
@@ -488,36 +631,51 @@ func staleJitter(prNumber int, interval time.Duration) time.Duration {
 	return time.Duration(int64(h%uint64(spread)) - spread/2)
 }
 
-// sweepingBlastMin is the last-render blast radius — distinct parents
-// (HelmReleases/Kustomizations) that changed or could not render — at or above
-// which a PR's next render is classified sweeping and serialized by the queue.
-// Routine PRs (an image bump, one app's values) touch a parent or two; a Flux
-// distribution/operator bump re-renders (or fails) every app in the repo, and
-// render memory scales with that fan-out. The threshold trades only latency,
-// never correctness: a big-but-not-repo-wide render classified sweeping merely
-// waits for the token, so it errs low rather than high.
-const sweepingBlastMin = 10
+// sweepingRenderedMin is the number of parents a render rendered (see
+// DiffResult.RenderedParents) at or above which the PR's next render is
+// classified sweeping and serialized by the queue. Render memory scales with
+// the parents rendered, not with the parents whose output changed: a PR that
+// edits every app's Kustomization re-renders every app while all of its
+// changes can sit under one parent. A one-app change renders a few parents;
+// a Flux distribution/operator bump can render every app in the repo. The
+// threshold trades only latency, never correctness: a big-but-not-repo-wide
+// render classified sweeping merely waits for the token, so it errs low
+// rather than high.
+const sweepingRenderedMin = 10
 
-// sweeping classifies pr's next render by the blast radius of its last stored
-// one: Impact.Parents counts the distinct parents with rendered changes,
-// Failures the objects that failed to render on either side, and Withheld the
-// parents whose output was left out under them (or because they were
-// suspended or skipped). The engine withholds a failed or withheld parent's
-// changes, so the three sets are disjoint and their sum approximates the
-// parents the render fanned out to, whichever side failed. A PR with no
-// stored result (never rendered, or never successfully) reads as routine: its
-// cost is unknown until rendered once. Results are persisted and restored at
-// startup, so the classification survives a restart — including one where the
-// previous batch of sweeping renders OOMed the process. Matches the queue's
-// sweepFunc.
+// renderInterruptedMax is how many renders of one head in a row a process exit
+// may cut short before the queue stops rendering that head. A render too big
+// for the pod on its own dies whether or not it is serialized, so without a
+// limit it would take the pod down on every retry. Every render in flight when
+// the process exits counts, but a retry renders alone (see queue.run), so only
+// a head's first interruption can be one it shared. A new commit, a forced
+// re-render (see retryInterrupted) or a graceful restart (see loadFrom)
+// retries it.
+const renderInterruptedMax = 3
+
+// sweeping classifies pr's next render. A PR one of whose renders a process
+// exit cut short is sweeping, so its retry, or a new head of it, doesn't
+// overlap another sweeping render. That includes a head at
+// renderInterruptedMax, which the queue fails without rendering: the run is
+// classified once, and a forced re-render or a newer head coalesced into it
+// can still render in it. Otherwise the render is classified by how many
+// parents its last stored one rendered (DiffResult.RenderedParents). A PR with
+// no stored result (never rendered, or never successfully) reads as routine:
+// its cost is unknown until rendered once. Results and the render ledger are
+// persisted and restored at startup, so the classification survives a restart
+// — including one where the previous batch of sweeping renders OOMed the
+// process. Matches the queue's sweepFunc.
 func (s *store) sweeping(pr api.PR) bool {
+	if n, otherHead := s.interruptions(pr); otherHead || n > 0 {
+		return true
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	j := s.jobs[pr.Number]
 	if j == nil || j.result == nil {
 		return false
 	}
-	return j.result.Impact.Parents+len(j.result.Failures)+j.result.Withheld >= sweepingBlastMin
+	return j.result.RenderedParents >= sweepingRenderedMin
 }
 
 // markClosed freezes a PR as merged: it keeps its last rendered diff but stamps
@@ -540,6 +698,7 @@ func (s *store) markClosed(number int, when time.Time) {
 	prev := j.savedDigest
 	s.mu.Unlock()
 
+	s.forgetRenders(number)
 	// Re-record with the merge stamp so the shelf survives a restart — off the
 	// lock; the merge always changes the content, so this writes.
 	s.persistRecord(j, rec, prev)
@@ -553,6 +712,7 @@ func (s *store) remove(number int) {
 	delete(s.jobs, number)
 	s.mu.Unlock()
 
+	s.forgetRenders(number)
 	s.del(number)
 }
 
@@ -582,6 +742,7 @@ func (s *store) pruneClosed(now time.Time, maxAge time.Duration, maxCount int) [
 	s.mu.Unlock()
 
 	for _, n := range removed {
+		s.forgetRenders(n)
 		s.del(n) // evict the pruned PRs from disk too
 	}
 	return removed

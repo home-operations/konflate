@@ -64,6 +64,14 @@ type DiffResult struct {
 	// which Failures lists.
 	Withheld int `json:"withheld,omitempty"`
 
+	// RenderedParents counts, on the side that rendered more, the producing
+	// parents with rendered output plus those that failed. A parent blocked
+	// behind a failure never ran, so it does not count. Render memory scales
+	// with it, whatever the diff shows, so the queue classifies the PR's next
+	// render by it (see store.sweeping); it is persisted with the result for
+	// that, and the SPA never needs it.
+	RenderedParents int `json:"renderedParents,omitempty"`
+
 	// Warnings are heuristic flags over the rendered diff (data-loss, privilege,
 	// RBAC, availability). Advisory by default (LevelCaution → a neutral check);
 	// a LevelBlocking warning escalates the check to a failure. Every heuristic

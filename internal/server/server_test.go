@@ -1686,6 +1686,40 @@ func TestMeta_FeaturesReflectAuth(t *testing.T) {
 	}
 }
 
+// TestRefreshPR_ForcedRetriesStoppedHead verifies the way back from the
+// interrupted-render limit: an ordinary refresh leaves the head failed without
+// rendering it, and a forced re-render (the push endpoint's) renders it again.
+func TestRefreshPR_ForcedRetriesStoppedHead(t *testing.T) {
+	t.Parallel()
+	var renders atomic.Int32
+	eng := &fakeEngine{fn: func(pr api.PR) (api.DiffResult, error) {
+		renders.Add(1)
+		return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
+	}}
+	prov := &fakeProvider{}
+	prov.setDetail(api.PR{Number: 1, Open: true, HeadRef: "f", BaseRef: "main", HeadSHA: "abc"})
+	s := newTestServer(t, ghCfg("tok"), prov, eng)
+	s.store.renders[1] = persist.RenderMark{HeadSHA: "abc", Interrupted: renderInterruptedMax}
+
+	if err := s.refreshPR(s.runCtx, 1, "webhook", false); err != nil {
+		t.Fatalf("refreshPR: %v", err)
+	}
+	if env := waitFor(t, s, 1); env.Status != api.JobError || renders.Load() != 0 {
+		t.Fatalf("status %s after %d renders, want error without a render", env.Status, renders.Load())
+	}
+
+	if err := s.refreshPR(s.runCtx, 1, "push", true); err != nil {
+		t.Fatalf("refreshPR (forced): %v", err)
+	}
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && renders.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if env := waitFor(t, s, 1); env.Status != api.JobReady || renders.Load() != 1 {
+		t.Fatalf("status %s after %d renders, want ready after one forced render", env.Status, renders.Load())
+	}
+}
+
 // TestRefreshPR_SkipsUnchangedRenderedHead verifies a metadata-only webhook
 // (labeled/edited — same head SHA, already rendered) does not re-render, while a
 // genuinely new head SHA does. Avoids a full render per chatty PR-metadata event.

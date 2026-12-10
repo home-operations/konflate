@@ -638,6 +638,7 @@ func (s *Server) Run(ctx context.Context) error {
 			_ = metricsSrv.Shutdown(sctx)
 		}
 		s.queue.wait() // gctx is cancelled, so in-flight renders observe it and drain promptly
+		s.store.markCleanExit()
 		return nil
 	})
 

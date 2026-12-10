@@ -247,11 +247,14 @@ type Config struct {
 	RepoCacheDir string `env:"-"`
 
 	// StateDir is where konflate persists its rendered diffs (one zstd-compressed
-	// JSON per PR) so the store survives restarts. Derived as <RepoCacheDir>/state
-	// in [Load] — it rides on the same volume as the source cache, so persistence
-	// is automatic once that volume is durable, and there is no separate knob. It
-	// sits beside flate's cache entries. One konflate process holds it at a
-	// time: a second one on the same cache volume and repo fails to start.
+	// JSON per PR) so the store survives restarts, plus the render ledger
+	// (renders.json) that spots renders a process exit cut short and a
+	// clean-exit record (clean-exit) of the last graceful shutdown. Derived as
+	// <RepoCacheDir>/state in [Load] — it rides on the same volume as the source
+	// cache, so persistence is automatic once that volume is durable, and there
+	// is no separate knob. It sits beside flate's cache entries. One konflate
+	// process holds it at a time: a second one on the same cache volume and repo
+	// fails to start.
 	StateDir string `env:"-"`
 
 	// CacheTTL is the age at which an unused entry of the on-disk source cache
