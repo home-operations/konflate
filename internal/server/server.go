@@ -609,6 +609,12 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.refreshLoop(gctx)
 	go s.relistWorker(gctx)
 	go s.checkRefreshWorker(gctx)
+	// The memory stall watch runs until Run returns, after the drain, rather
+	// than stopping on the shutdown signal: draining waits on the in-flight
+	// renders, and a stall holds those up too.
+	watchCtx, stopWatch := context.WithCancel(context.WithoutCancel(gctx))
+	defer stopWatch()
+	s.watchMemoryStall(watchCtx)
 
 	g.Go(func() error { return serve(mainSrv, "main", s.log) })
 	if metricsSrv != nil {

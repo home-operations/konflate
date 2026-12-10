@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -293,6 +295,14 @@ func (q *queue) run(pr api.PR) {
 		q.mu.Unlock()
 		return
 	}
+}
+
+// inFlight returns the numbers of the PRs being rendered or waiting to, in
+// order.
+func (q *queue) inFlight() []int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return slices.Sorted(maps.Keys(q.inflight))
 }
 
 // clear drops a PR from the in-flight set (used when shutdown pre-empts it).
