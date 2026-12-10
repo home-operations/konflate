@@ -128,14 +128,22 @@ func TestMemoryStallWatch(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			writePressure(t, path, tc.readings[0])
 			done := make(chan struct{})
-			go func() { w.run(ctx); close(done) }()
-			for _, r := range tc.readings[1:] {
-				time.Sleep(15 * time.Millisecond)
+			var last time.Time
+			for i, r := range tc.readings {
+				if i > 0 {
+					time.Sleep(15 * time.Millisecond)
+				}
+				if i == len(tc.readings)-1 {
+					// Taken before the watch can see the last reading, so it
+					// can't act on that reading any earlier than this.
+					last = time.Now()
+				}
 				writePressure(t, path, r)
+				if i == 0 {
+					go func() { w.run(ctx); close(done) }()
+				}
 			}
-			last := time.Now()
 			select {
 			case code := <-exited:
 				if !tc.wantExit || code != 1 {
