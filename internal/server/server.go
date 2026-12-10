@@ -796,16 +796,21 @@ func refreshCadence(interval time.Duration) (cadence time.Duration, enabled bool
 // staleness cadence — the backstop for an inbound webhook that never arrived. A
 // PR whose head advanced uses RefreshInterval; one whose head is unchanged uses
 // the slower RerenderInterval (it would otherwise re-render an identical diff).
+// A PR whose render is already queued or running is left to it: enqueued
+// again, it would render a second time once that render finishes.
 func (s *Server) refreshStale(now time.Time) {
 	stale := s.store.stalePRs(now, s.cfg.RefreshInterval, s.cfg.RerenderInterval)
+	queued := 0
 	for _, pr := range stale {
-		s.log.Debug("queuing render", "pr", pr.Number, "reason", "stale")
-		s.queue.enqueue(pr)
+		if s.queue.enqueueIdle(pr) {
+			s.log.Debug("queued render", "pr", pr.Number, "reason", "stale")
+			queued++
+		}
 	}
 	// One summary line, not one per PR: the open set goes stale together, so the
 	// per-PR detail would be a periodic burst of near-identical lines.
-	if len(stale) > 0 {
-		s.log.Info("queued stale renders", "count", len(stale))
+	if queued > 0 {
+		s.log.Info("queued stale renders", "count", queued)
 	}
 }
 

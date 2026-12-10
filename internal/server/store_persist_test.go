@@ -258,6 +258,68 @@ func TestStore_InterruptedRenders(t *testing.T) {
 	}
 }
 
+// TestStore_StartupRetries covers which head a start retries (see
+// takeStartupRetry): any a process exit cut short, one at the limit included,
+// asked for once.
+func TestStore_StartupRetries(t *testing.T) {
+	t.Parallel()
+	a, b := api.PR{Number: 1, HeadSHA: "a"}, api.PR{Number: 1, HeadSHA: "b"}
+	stop := func(r *restarts) {
+		for range renderInterruptedMax {
+			r.exitMidRender(a)
+		}
+	}
+	cases := []struct {
+		name    string
+		history func(r *restarts)
+		pr      api.PR
+		want    bool
+	}{
+		{"never interrupted", func(*restarts) {}, a, false},
+		{"one exit mid-render", func(r *restarts) { r.exitMidRender(a) }, a, true},
+		{"another head", func(r *restarts) { r.exitMidRender(a) }, b, false},
+		{"a restart before the retry keeps it", func(r *restarts) { r.exitMidRender(a); r.restart() }, a, true},
+		{"the limit", stop, a, true},
+		{"a restart keeps a stopped head's retry", func(r *restarts) { stop(r); r.restart() }, a, true},
+		{"a graceful restart retries a stopped head", func(r *restarts) { stop(r); r.s.markCleanExit(); r.restart() }, a, true},
+		{"the queue taking the PR on uses it up", func(r *restarts) { r.exitMidRender(a); r.s.dropStartupRetry(1) }, a, false},
+		{"asking for another head uses it up", func(r *restarts) { r.exitMidRender(a); r.s.takeStartupRetry(b) }, a, false},
+		{
+			name: "a merged PR drops it",
+			history: func(r *restarts) {
+				r.exitMidRender(a)
+				r.s.upsertPR(a, false)
+				r.s.markClosed(1, r.s.now())
+			},
+			pr: a,
+		},
+		{"a removed PR drops it", func(r *restarts) { r.exitMidRender(a); r.s.upsertPR(a, false); r.s.remove(1) }, a, false},
+		{
+			name: "pruning a merged PR drops it",
+			history: func(r *restarts) {
+				r.s.upsertPR(a, false)
+				r.s.markClosed(1, r.s.now().Add(-time.Hour))
+				r.exitMidRender(a)
+				r.s.pruneClosed(r.s.now(), time.Minute, 0)
+			},
+			pr: a,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newRestarts(t)
+			tc.history(r)
+			if got := r.s.takeStartupRetry(tc.pr); got != tc.want {
+				t.Errorf("takeStartupRetry = %v, want %v", got, tc.want)
+			}
+			if r.s.takeStartupRetry(tc.pr) {
+				t.Error("a startup retry was taken twice")
+			}
+		})
+	}
+}
+
 // TestStore_SkipsUnchangedWrites verifies the staleness backstop's identical
 // re-render is a no-op on disk: we delete the file behind the store's back, and
 // because the content digest is unchanged the store must not recreate it — only

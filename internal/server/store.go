@@ -81,6 +81,10 @@ type store struct {
 	// an older state. Never take mu while holding rendersMu.
 	rendersMu sync.Mutex
 	renders   map[int]persist.RenderMark
+	// startupRetries holds, by PR, the head loadFrom found cut short, until a
+	// list takes it (see takeStartupRetry), the queue takes the PR on (see
+	// dropStartupRetry), or the PR leaves the open set. Guarded by rendersMu.
+	startupRetries map[int]string
 }
 
 func newStore() *store {
@@ -89,9 +93,10 @@ func newStore() *store {
 
 // loadFrom attaches a persistence store and restores the records it holds into
 // this (freshly built, empty) store. Records are restored verbatim; the next
-// refresh reconciles them against the forge — an open PR re-renders only if its
-// head advanced, a merged PR is dropped only once past retention. Signals are
-// recomputed from the diff rather than persisted. Call once, at startup.
+// refresh reconciles them against the forge — an open PR is queued only if its
+// head advanced or a process exit cut a render of its head short, a merged PR
+// is dropped only once past retention. Signals are recomputed from the diff
+// rather than persisted. Call once, at startup.
 func (s *store) loadFrom(p *persist.Store, log *slog.Logger) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -147,6 +152,13 @@ func (s *store) loadFrom(p *persist.Store, log *slog.Logger) {
 	}
 	if changed {
 		s.saveRendersLocked()
+	}
+	// Every head the ledger holds now is one a process exit cut short. Each is
+	// queued when its PR is next listed (see takeStartupRetry), even one whose
+	// stored diff reads as current.
+	s.startupRetries = make(map[int]string, len(s.renders))
+	for number, mark := range s.renders {
+		s.startupRetries[number] = mark.HeadSHA
 	}
 }
 
@@ -278,11 +290,13 @@ func (s *store) retryInterrupted(number int) {
 	s.saveRendersLocked()
 }
 
-// forgetRenders drops the ledger entry of a PR that left the open set. A render
-// still running keeps its mark, without a streak, until finishRender.
+// forgetRenders drops the ledger entry and startup retry of a PR that left the
+// open set. A render still running keeps its mark, without a streak, until
+// finishRender.
 func (s *store) forgetRenders(number int) {
 	s.rendersMu.Lock()
 	defer s.rendersMu.Unlock()
+	delete(s.startupRetries, number)
 	mark, ok := s.renders[number]
 	if !ok || (mark.Running && mark.Interrupted == 0) {
 		return
@@ -294,6 +308,27 @@ func (s *store) forgetRenders(number int) {
 		delete(s.renders, number)
 	}
 	s.saveRendersLocked()
+}
+
+// takeStartupRetry reports whether pr's head is one loadFrom found cut short,
+// so the caller queues it although a diff stored for that head reads as
+// current: the queue renders it again or, at renderInterruptedMax, records why
+// it stopped. It answers once per PR, whatever the head: a second enqueue
+// while the retry waits its turn would render the head twice.
+func (s *store) takeStartupRetry(pr api.PR) bool {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	head, ok := s.startupRetries[pr.Number]
+	delete(s.startupRetries, pr.Number)
+	return ok && head == pr.HeadSHA
+}
+
+// dropStartupRetry drops PR number's startup retry, whatever its head, once
+// the queue takes the PR on (see queue.enqueue).
+func (s *store) dropStartupRetry(number int) {
+	s.rendersMu.Lock()
+	defer s.rendersMu.Unlock()
+	delete(s.startupRetries, number)
 }
 
 // interruptions is how many renders of pr's head in a row a process exit cut

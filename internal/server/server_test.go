@@ -204,6 +204,22 @@ func waitFor(t *testing.T, s *Server, number int) api.DiffEnvelope {
 	return api.DiffEnvelope{}
 }
 
+// waitIdle waits until s's queue holds no render.
+func waitIdle(t *testing.T, s *Server) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.queue.mu.Lock()
+		n := len(s.queue.inflight)
+		s.queue.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the queue never went idle")
+}
+
 // --- tests ---------------------------------------------------------------
 
 // TestServer_WebhookRelistCoalesces verifies a burst of relist triggers collapses
@@ -1152,6 +1168,7 @@ func TestServer_RefreshStaleReRendersOpenOnly(t *testing.T) {
 	// Initial render of the open PR.
 	s.refreshList(s.runCtx)
 	waitFor(t, s, 1)
+	waitIdle(t, s) // the store reads ready a moment before the queue lets go of the PR
 	// A merged PR that has already rendered, then frozen onto the shelf.
 	s.store.upsertPR(api.PR{Number: 2, Open: true}, false)
 	s.store.setResult(2, api.DiffResult{PRNumber: 2})
@@ -1180,6 +1197,49 @@ func TestServer_RefreshStaleReRendersOpenOnly(t *testing.T) {
 	}
 	if renders[2] != 0 {
 		t.Errorf("merged PR rendered %d times, want 0 (frozen)", renders[2])
+	}
+}
+
+// TestRefreshStale_LeavesQueuedPRs verifies the staleness pass renders a stale
+// PR once: one the queue already holds is left to the render it has coming,
+// which would otherwise run the same head again once it finished.
+func TestRefreshStale_LeavesQueuedPRs(t *testing.T) {
+	t.Parallel()
+	pr := api.PR{Number: 1, Open: true, HeadRef: "f", BaseRef: "main", HeadSHA: "abc"}
+	cases := []struct {
+		name   string
+		queued bool // a render of the PR waits its turn when the pass runs
+	}{
+		{"a stale PR is queued", false},
+		{"a stale PR already queued is not queued again", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var renders atomic.Int32
+			eng := &fakeEngine{fn: func(pr api.PR) (api.DiffResult, error) {
+				renders.Add(1)
+				return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
+			}}
+			cfg := ghCfg("tok")
+			cfg.RefreshInterval = 30 * time.Minute
+			s := newTestServer(t, cfg, &fakeProvider{prs: []api.PR{pr}}, eng)
+			s.store.upsertPR(pr, false)
+			s.store.setResult(1, api.DiffResult{PRNumber: 1, HeadSHA: "abc"})
+
+			// Hold every render back while the pass runs, an hour on.
+			s.queue.gate.Lock()
+			if tc.queued {
+				s.queue.enqueue(pr)
+			}
+			s.refreshStale(s.store.now().Add(time.Hour))
+			s.queue.gate.Unlock()
+			waitIdle(t, s)
+
+			if got := renders.Load(); got != 1 {
+				t.Errorf("renders = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -1722,6 +1782,160 @@ func TestRefreshPR_ForcedRetriesStoppedHead(t *testing.T) {
 	}
 	if env := waitFor(t, s, 1); env.Status != api.JobReady || renders.Load() != 1 {
 		t.Fatalf("status %s after %d renders, want ready after one forced render", env.Status, renders.Load())
+	}
+}
+
+// TestRefreshList_RetriesInterruptedRender verifies the list after a start
+// queues a head whose render a process exit cut short, although the diff
+// stored for that head reads as current and nothing else would queue it. A
+// head the queue may still render renders once, however often the PR is
+// listed or queued another way while the retry waits its turn; a head at the
+// limit keeps its diff, with why the queue stopped rendering it.
+func TestRefreshList_RetriesInterruptedRender(t *testing.T) {
+	t.Parallel()
+	pr := api.PR{Number: 1, Open: true, HeadRef: "f", BaseRef: "main", HeadSHA: "abc"}
+	advanced, draft := pr, pr
+	advanced.HeadSHA = "def"
+	draft.Draft = true
+	cutShort := persist.RenderMark{HeadSHA: "abc", Running: true}
+	lastCutShort := persist.RenderMark{HeadSHA: "abc", Running: true, Interrupted: renderInterruptedMax - 1}
+	stopped := persist.RenderMark{HeadSHA: "abc", Interrupted: renderInterruptedMax}
+	cases := []struct {
+		name          string
+		mark          persist.RenderMark // the last process's ledger entry for PR 1; zero = none
+		clean         bool               // the last process exited cleanly
+		listed        api.PR             // PR 1 as the forge lists it
+		listFails     bool               // a list fails first
+		forcedBefore  bool               // a forced re-render finishes before the lists
+		forcedDuring  bool               // a forced re-render waits its turn while they run
+		retaken       bool               // the list took the retry before that forced re-render was queued
+		webhookBefore bool               // a webhook about the PR arrives before the lists
+		admittedAfter bool               // after the lists, a webhook says the filter admits the PR
+		left          int                // startup retries left after the lists
+		want          int32              // renders
+		stopped       bool               // the PR's refresh error says the queue stopped rendering the head
+	}{
+		{name: "no render cut short", listed: pr},
+		{name: "a render cut short", mark: cutShort, listed: pr, want: 1},
+		{name: "a failed list keeps the retry", mark: cutShort, listed: pr, listFails: true, want: 1},
+		{name: "a graceful restart retries a stopped head", mark: stopped, clean: true, listed: pr, want: 1},
+		{name: "a crash leaves a stopped head stopped", mark: stopped, listed: pr, stopped: true},
+		{name: "a crash that stops a head records why", mark: lastCutShort, listed: pr, stopped: true},
+		{name: "a head that advanced renders once", mark: cutShort, listed: advanced, want: 1},
+		{name: "a hidden PR is not rendered", mark: cutShort, listed: draft, left: 1},
+		{name: "a hidden PR is retried once admitted", mark: cutShort, listed: draft, admittedAfter: true, want: 1},
+		{name: "a webhook before the first list is the retry", mark: cutShort, listed: pr, webhookBefore: true, want: 1},
+		{name: "a forced re-render is the retry", mark: cutShort, listed: pr, forcedBefore: true, want: 1},
+		{name: "a forced re-render waiting its turn is the retry", mark: cutShort, listed: pr, forcedDuring: true, want: 1},
+		{name: "a list that took the retry as a forced re-render was queued", mark: cutShort, listed: pr, forcedDuring: true, retaken: true, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			p, err := persist.New(dir, discardLog())
+			if err != nil {
+				t.Fatalf("persist.New: %v", err)
+			}
+			// An earlier render of the head stored its diff.
+			if err := p.Save(persist.Record{
+				PR: pr, Status: api.JobReady, Result: &api.DiffResult{PRNumber: 1, HeadSHA: "abc"}, RenderedAt: time.Now(),
+			}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			if tc.mark != (persist.RenderMark{}) {
+				if err := p.SaveRenders(map[int]persist.RenderMark{1: tc.mark}); err != nil {
+					t.Fatalf("SaveRenders: %v", err)
+				}
+			}
+			if tc.clean {
+				if err := p.MarkCleanExit(); err != nil {
+					t.Fatalf("MarkCleanExit: %v", err)
+				}
+			}
+			cfg := ghCfg("tok")
+			cfg.StateDir = dir
+			if cfg.PRFilter, err = prfilter.Compile(`!pr.draft`); err != nil {
+				t.Fatalf("compile filter: %v", err)
+			}
+			var renders atomic.Int32
+			eng := &fakeEngine{fn: func(pr api.PR) (api.DiffResult, error) {
+				renders.Add(1)
+				return api.DiffResult{PRNumber: pr.Number, HeadSHA: pr.HeadSHA}, nil
+			}}
+			prov := &fakeProvider{prs: []api.PR{tc.listed}}
+			s := newTestServer(t, cfg, prov, eng)
+			forced := func() {
+				t.Helper()
+				if err := s.refreshPR(s.runCtx, 1, "push", true); err != nil {
+					t.Fatalf("refreshPR: %v", err)
+				}
+			}
+
+			if tc.listFails {
+				prov.mu.Lock()
+				prov.listErr = errors.New("fake: forge unreachable")
+				prov.mu.Unlock()
+				s.refreshList(s.runCtx)
+				prov.mu.Lock()
+				prov.listErr = nil
+				prov.mu.Unlock()
+			}
+			if tc.forcedBefore {
+				forced()
+				waitIdle(t, s)
+			}
+			if tc.webhookBefore {
+				if err := s.refreshPR(s.runCtx, 1, "webhook", false); err != nil {
+					t.Fatalf("refreshPR: %v", err)
+				}
+				waitIdle(t, s)
+			}
+			// Hold renders back, as renders in flight hold back an interrupted
+			// PR's retry, while the PR is listed twice.
+			s.queue.gate.RLock()
+			if tc.forcedDuring {
+				forced()
+				if tc.retaken {
+					// As if a list had taken the retry just before the forced
+					// re-render was queued, and schedules it only now.
+					s.store.rendersMu.Lock()
+					s.store.startupRetries[1] = pr.HeadSHA
+					s.store.rendersMu.Unlock()
+				}
+			}
+			s.refreshList(s.runCtx)
+			s.refreshList(s.runCtx)
+			s.queue.gate.RUnlock()
+			waitIdle(t, s)
+			if tc.admittedAfter {
+				prov.setDetail(pr)
+				if err := s.refreshPR(s.runCtx, 1, "webhook", false); err != nil {
+					t.Fatalf("refreshPR: %v", err)
+				}
+				waitIdle(t, s)
+			}
+
+			if got := renders.Load(); got != tc.want {
+				t.Errorf("renders = %d, want %d", got, tc.want)
+			}
+			env, _ := s.store.get(1)
+			if env.Status != api.JobReady || env.Diff == nil {
+				t.Errorf("status %s with a diff %v, want ready with one", env.Status, env.Diff != nil)
+			}
+			switch {
+			case tc.stopped && !strings.Contains(env.RefreshError, "stopped rendering"):
+				t.Errorf("refresh error %q, want why the queue stopped rendering the head", env.RefreshError)
+			case !tc.stopped && env.RefreshError != "":
+				t.Errorf("refresh error %q, want none", env.RefreshError)
+			}
+			s.store.rendersMu.Lock()
+			left := len(s.store.startupRetries)
+			s.store.rendersMu.Unlock()
+			if left != tc.left {
+				t.Errorf("%d startup retries left, want %d", left, tc.left)
+			}
+		})
 	}
 }
 

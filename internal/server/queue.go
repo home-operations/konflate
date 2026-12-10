@@ -89,8 +89,21 @@ func newQueue(
 }
 
 // enqueue schedules a diff for pr, coalescing with any in-flight job for the
-// same PR number.
-func (q *queue) enqueue(pr api.PR) {
+// same PR number. Whatever head it renders, the scheduled render stands in for
+// the PR's startup retry (see store.takeStartupRetry): the retry is dropped
+// before the PR is in flight, so a list can't also take it and queue one more
+// render behind it.
+func (q *queue) enqueue(pr api.PR) { q.schedule(pr, true) }
+
+// enqueueIdle schedules a diff for pr unless a render of the PR is already
+// queued or running, which covers it, and reports whether it scheduled one.
+// Deciding under the queue's lock keeps two callers from both scheduling it.
+func (q *queue) enqueueIdle(pr api.PR) bool { return q.schedule(pr, false) }
+
+// schedule is enqueue (coalesce) or enqueueIdle; it reports whether it
+// started a run.
+func (q *queue) schedule(pr api.PR, coalesce bool) bool {
+	q.store.dropStartupRetry(pr.Number)
 	// Which PRs reach the queue is decided upstream by the CEL PR filter
 	// (config.PRFilterExpr) — forks are excluded by default and only tracked when
 	// an operator's expression admits them. So whatever arrives here renders.
@@ -100,12 +113,14 @@ func (q *queue) enqueue(pr api.PR) {
 		// the same lock wait() uses to set closing, is what keeps an Add from
 		// racing wait()'s wg.Wait — a sync.WaitGroup misuse that can panic.
 		q.mu.Unlock()
-		return
+		return false
 	}
 	if _, ok := q.inflight[pr.Number]; ok {
-		q.pending[pr.Number] = pr // coalesce; remember the freshest metadata
+		if coalesce {
+			q.pending[pr.Number] = pr // remember the freshest metadata
+		}
 		q.mu.Unlock()
-		return
+		return false
 	}
 	q.inflight[pr.Number] = struct{}{}
 	q.wg.Add(1) // under mu and gated by !closing → never concurrent with wait()'s Wait
@@ -116,6 +131,7 @@ func (q *queue) enqueue(pr api.PR) {
 	q.emit(pr.Number, api.JobPending, "")
 
 	go q.run(pr)
+	return true
 }
 
 // renderWithRecover runs the engine, converting a panic into an error for that
