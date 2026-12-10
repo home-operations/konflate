@@ -116,8 +116,16 @@ func TestClusterIDs(t *testing.T) {
 	}
 }
 
+// TestParentLabel covers the parent labels: flate's internal entry
+// Kustomization, built here by flate's own constructor, reads as its path
+// behind "./" and never shares the label of a real Kustomization.
 func TestParentLabel(t *testing.T) {
 	t.Parallel()
+	entry := func(source manifest.NamedResource, path string) manifest.NamedResource {
+		return manifest.NewEntryKustomization(source, path, manifest.NamedResource{}).Named()
+	}
+	realProd := manifest.NamedResource{Group: manifest.FluxKustomizeDomain, Kind: manifest.KindKustomization, Namespace: "clusters", Name: "prod"}
+	entryProd := entry(manifest.BootstrapSourceID, "clusters/prod")
 	cases := []struct {
 		name string
 		nr   manifest.NamedResource
@@ -125,19 +133,42 @@ func TestParentLabel(t *testing.T) {
 	}{
 		{"a namespaced parent", manifest.NamedResource{Kind: "HelmRelease", Namespace: "default", Name: "demo"}, "HelmRelease default/demo"},
 		{"a cluster-scoped parent", manifest.NamedResource{Kind: "ResourceSet", Name: "apps"}, "ResourceSet apps"},
+		{"flate's internal entry Kustomization", entry(manifest.BootstrapSourceID, "kubernetes/flux/cluster"), "Kustomization ./kubernetes/flux/cluster"},
+		{"an entry at the repo root", entry(manifest.BootstrapSourceID, "."), "Kustomization ."},
 		{
-			// The internal entry is named by its cluster path; its placeholder
-			// namespace must not reach a label.
-			name: "flate's internal entry Kustomization",
-			nr:   manifest.NamedResource{Group: manifest.FluxKustomizeDomain, Kind: manifest.KindKustomization, Namespace: "\x00", Name: "kubernetes/flux/cluster"},
-			want: "Kustomization kubernetes/flux/cluster",
+			name: "an entry of a non-bootstrap source",
+			nr:   entry(manifest.NamedResource{Group: manifest.SourceDomain, Kind: manifest.KindGitRepository, Namespace: "flux-system", Name: "apps"}, "deploy"),
+			want: "Kustomization ./source.toolkit.fluxcd.io/GitRepository/flux-system/apps/deploy",
 		},
+		{"a real Kustomization of an entry's namespace/name", realProd, "Kustomization clusters/prod"},
+		{"an entry at a real Kustomization's namespace/name", entryProd, "Kustomization ./clusters/prod"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			if got := parentLabel(tc.nr); got != tc.want {
 				t.Errorf("parentLabel = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	pairs := []struct {
+		name        string
+		entry, real manifest.NamedResource
+	}{
+		{"an entry at a real Kustomization's namespace/name", entryProd, realProd},
+		{
+			// parentInfos labels a Kustomization document by its authored
+			// metadata, so one without a namespace is labelled by name alone.
+			name:  "an entry at a namespace-less Kustomization document's name",
+			entry: entry(manifest.BootstrapSourceID, "cluster"),
+			real:  manifest.NamedResource{Kind: manifest.KindKustomization, Name: "cluster"},
+		},
+	}
+	for _, p := range pairs {
+		t.Run(p.name+" never shares its label", func(t *testing.T) {
+			t.Parallel()
+			if parentLabel(p.entry) == parentLabel(p.real) {
+				t.Errorf("entry %+v and %+v share the label %q", p.entry, p.real, parentLabel(p.real))
 			}
 		})
 	}
