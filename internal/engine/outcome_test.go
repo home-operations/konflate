@@ -763,6 +763,49 @@ func TestWithheldCount(t *testing.T) {
 	}
 }
 
+func TestRenderedParents(t *testing.T) {
+	t.Parallel()
+	apps, extra, demo := ksID("flux-system", "apps"), ksID("flux-system", "extra"), hrID("default", "demo")
+	source := manifest.NamedResource{Group: manifest.SourceDomain, Kind: manifest.KindOCIRepository, Namespace: "flux-system", Name: "charts"}
+	cases := []struct {
+		name       string
+		base, head side
+		want       int
+	}{
+		{"nothing rendered", side{}, side{}, 0},
+		{
+			name: "the side that ran more",
+			base: side{manifests: batches(map[manifest.NamedResource]int{entryID: 1, apps: 2})},
+			head: side{manifests: batches(map[manifest.NamedResource]int{entryID: 1, apps: 2, demo: 3})},
+			want: 3,
+		},
+		{
+			// A failed parent cost its render; the one blocked behind it never ran.
+			name: "failed counts, blocked does not",
+			head: side{
+				manifests: batches(map[manifest.NamedResource]int{entryID: 1}),
+				failed:    union(statuses(orchestrator.OutcomeFailed, apps), statuses(orchestrator.OutcomeBlocked, extra)),
+			},
+			want: 2,
+		},
+		{"a failed source is not a parent", side{}, side{failed: statuses(orchestrator.OutcomeFailed, source)}, 0},
+		{"documents with no producing parent", side{manifests: batches(map[manifest.NamedResource]int{{}: 2})}, side{}, 0},
+		{
+			name: "a parent with output that also failed counts once",
+			base: side{manifests: batches(map[manifest.NamedResource]int{apps: 1}), failed: statuses(orchestrator.OutcomeFailed, apps)},
+			want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := renderedParents(tc.base, tc.head); got != tc.want {
+				t.Errorf("renderedParents = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestWithheldWarnings(t *testing.T) {
 	t.Parallel()
 	sonarr, sonarrHR, prereq := ksID("media", "sonarr"), hrID("media", "sonarr"), ksID("media", "prereq")

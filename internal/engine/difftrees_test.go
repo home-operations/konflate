@@ -63,7 +63,7 @@ const entryParent = "Kustomization \x00/root"
 // against one fixture cluster with small per-case edits: a GitRepository, a
 // Kustomization apps holding HelmRelease default/demo (a local chart emitting
 // a ConfigMap and a PVC), and a Kustomization extra that dependsOn apps. The
-// expectations were observed with flate v0.8.1. No t.Parallel: RenderTrees
+// expectations were observed with flate v0.8.2. No t.Parallel: RenderTrees
 // sets flate's process-wide egress guard.
 func TestDiffTrees(t *testing.T) {
 	breakApps := func(t *testing.T, tree string) {
@@ -110,10 +110,12 @@ func TestDiffTrees(t *testing.T) {
 		changes  []string // "status Kind ns/name < parent"
 		failures []failure
 		withheld int
+		rendered int      // DiffResult.RenderedParents
 		warnings []string // "rule Resource"
 	}{
 		{
-			name: "values",
+			name:     "values",
+			rendered: 2,
 			prepare: func(t *testing.T, _, head string) {
 				edit(t, head, "apps/helmrelease.yaml", "greeting: hi", "greeting: hello")
 			},
@@ -125,7 +127,8 @@ func TestDiffTrees(t *testing.T) {
 		{
 			// A re-encryption reads as no change, and the HelmRelease and the chart
 			// output that interpolates its value each raise sops-changed.
-			name: "sops-reencrypt",
+			name:     "sops-reencrypt",
+			rendered: 2,
 			prepare: func(t *testing.T, base, head string) {
 				encryptGreeting(t, base, "aXYx")
 				encryptGreeting(t, head, "aXYy")
@@ -137,7 +140,8 @@ func TestDiffTrees(t *testing.T) {
 			// withheld, and no sops-changed names anything in it. The changed
 			// HelmRelease default/demo renders on base, so it counts as withheld
 			// too.
-			name: "sops-suspend-head",
+			name:     "sops-suspend-head",
+			rendered: 3,
 			prepare: func(t *testing.T, base, head string) {
 				dropExtraDependsOn(t, base)
 				dropExtraDependsOn(t, head)
@@ -153,7 +157,8 @@ func TestDiffTrees(t *testing.T) {
 			// The failed KS's own output, its blocked dependent's and its child
 			// HelmRelease's (unavailable, not failed) are withheld on both sides:
 			// no phantom removals, no removed-pvc, no dangling-dependson.
-			name: "break-head",
+			name:     "break-head",
+			rendered: 3,
 			prepare: func(t *testing.T, _, head string) {
 				breakApps(t, head)
 				edit(t, head, "extra/configmap.yaml", `a: "1"`, `a: "2"`)
@@ -164,7 +169,8 @@ func TestDiffTrees(t *testing.T) {
 		{
 			// The same pair reversed: the PR fixes the render. flate withholds the
 			// head's restored output too.
-			name: "fix",
+			name:     "fix",
+			rendered: 3,
 			prepare: func(t *testing.T, _, head string) {
 				breakApps(t, head)
 				edit(t, head, "extra/configmap.yaml", `a: "1"`, `a: "2"`)
@@ -175,7 +181,8 @@ func TestDiffTrees(t *testing.T) {
 		},
 		{
 			// A failure the PR does not fix masks the PR's own change under it.
-			name: "pre-existing",
+			name:     "pre-existing",
+			rendered: 1,
 			prepare: func(t *testing.T, base, head string) {
 				breakApps(t, base)
 				breakApps(t, head)
@@ -186,7 +193,8 @@ func TestDiffTrees(t *testing.T) {
 		{
 			// Suspension reaches konflate only through the paired selection: the
 			// KS's output is withheld and disclosed, its own doc change still shows.
-			name: "suspend-head",
+			name:     "suspend-head",
+			rendered: 2,
 			prepare: func(t *testing.T, base, head string) {
 				dropExtraDependsOn(t, base)
 				dropExtraDependsOn(t, head)
@@ -200,7 +208,8 @@ func TestDiffTrees(t *testing.T) {
 			// apps rendered on base only as extra's prerequisite, and the head
 			// reports it Unchanged: its batch pairs as nothing, so no phantom
 			// removal of HR demo or the PVC, and no removed-pvc.
-			name: "remove-dependson",
+			name:     "remove-dependson",
+			rendered: 3,
 			prepare: func(t *testing.T, base, head string) {
 				addAppsPVC(t, base, head)
 				dropExtraDependsOn(t, head)
@@ -210,7 +219,8 @@ func TestDiffTrees(t *testing.T) {
 		},
 		{
 			// The reverse: apps renders on head only. No phantom addition.
-			name: "add-dependson",
+			name:     "add-dependson",
+			rendered: 3,
 			prepare: func(t *testing.T, base, head string) {
 				addAppsPVC(t, base, head)
 				dropExtraDependsOn(t, head)
@@ -223,7 +233,8 @@ func TestDiffTrees(t *testing.T) {
 			// A genuine removal: the entry batch rendered on both sides and the
 			// head's lacks KS apps, so everything under it is removed and extra's
 			// dependsOn dangles. extra itself is blocked and withheld.
-			name: "remove-ks",
+			name:     "remove-ks",
+			rendered: 4,
 			prepare: func(t *testing.T, _, head string) {
 				edit(t, head, "root/cluster.yaml", "---\napiVersion: kustomize.toolkit.fluxcd.io/v1\nkind: Kustomization\n"+
 					"metadata:\n  name: apps\n  namespace: flux-system\nspec:\n  interval: 10m\n  path: ./apps\n  prune: true\n"+
@@ -245,7 +256,8 @@ func TestDiffTrees(t *testing.T) {
 			// apps emits HR demo and KS child on base, and nothing on head: flate
 			// omits its empty batch, yet it rendered, so both are removed and
 			// extra's dependsOn on child dangles.
-			name: "empty-producer",
+			name:     "empty-producer",
+			rendered: 3,
 			prepare: func(t *testing.T, base, head string) {
 				for _, tree := range []string{base, head} {
 					write(t, tree, "apps/child.yaml", "apiVersion: kustomize.toolkit.fluxcd.io/v1\nkind: Kustomization\n"+
@@ -317,6 +329,9 @@ func TestDiffTrees(t *testing.T) {
 
 			if got.Withheld != tc.withheld {
 				t.Errorf("withheld = %d, want %d", got.Withheld, tc.withheld)
+			}
+			if got.RenderedParents != tc.rendered {
+				t.Errorf("rendered parents = %d, want %d", got.RenderedParents, tc.rendered)
 			}
 
 			warnings := make([]string, 0, len(got.Warnings))

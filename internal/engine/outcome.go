@@ -318,6 +318,28 @@ func withheldCount(
 	return n
 }
 
+// renderedParents is DiffResult.RenderedParents: on the side that rendered more,
+// the producing parents with an output batch plus the ones that failed. A
+// failed parent still cost its render; a blocked one never ran, and a failed
+// source is not a parent.
+func renderedParents(base, head side) int {
+	ran := func(s side) int {
+		parents := make(map[manifest.NamedResource]struct{}, len(s.manifests)+len(s.failed))
+		for p := range s.manifests {
+			if p != (manifest.NamedResource{}) {
+				parents[p] = struct{}{}
+			}
+		}
+		for p, info := range s.failed {
+			if info.Outcome == orchestrator.OutcomeFailed && p.KindInfo().Parent {
+				parents[p] = struct{}{}
+			}
+		}
+		return len(parents)
+	}
+	return max(ran(base), ran(head))
+}
+
 // withheldWarnings discloses each withheld root (cause == itself) that no
 // RenderFailure already explains, typically a parent suspended or skipped on
 // a side, as one caution ("diff-withheld"). A root is disclosed when it is a
