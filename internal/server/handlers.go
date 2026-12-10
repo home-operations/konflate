@@ -417,15 +417,21 @@ func (s *Server) refreshPR(ctx context.Context, number int, reason string, force
 	// and already rendered — a metadata-only webhook (labeled/edited/assigned/…),
 	// where the upserted metadata (labels/title) is all that changed. A new push
 	// (advanced head), a retarget (base changed → a different merge-base → a
-	// different diff), a first sighting, a prior error/pending, a newly-allowed PR,
-	// or a head whose render a process exit cut short (see store.takeStartupRetry)
-	// all fall through and enqueue. force skips the gate: the push endpoint is an
+	// different diff), a first sighting, a prior error/pending, or a newly-allowed
+	// PR all fall through and enqueue; so does a head whose render a process exit
+	// cut short (see store.takeStartupRetry), unless a render of the PR is already
+	// queued or running. force skips the gate: the push endpoint is an
 	// explicit "re-render now" honouring a base-branch move or manual retry the head
 	// SHA can't reflect.
 	if !force && hadPrev && prev.Status == api.JobReady && prev.Diff != nil &&
-		prev.Diff.HeadSHA == pr.HeadSHA && prev.PR.BaseRef == pr.BaseRef && pr.HeadSHA != "" &&
-		!s.store.takeStartupRetry(pr) {
-		s.log.Debug("skipping render; head and base unchanged and already rendered", "pr", number, "reason", reason)
+		prev.Diff.HeadSHA == pr.HeadSHA && prev.PR.BaseRef == pr.BaseRef && pr.HeadSHA != "" {
+		if !s.store.takeStartupRetry(pr) {
+			s.log.Debug("skipping render; head and base unchanged and already rendered", "pr", number, "reason", reason)
+			return nil
+		}
+		if s.queue.enqueueIdle(pr) {
+			s.log.Info("queued render", "pr", number, "reason", "interrupted render")
+		}
 		return nil
 	}
 	if force {
@@ -616,8 +622,13 @@ func (s *Server) refreshList(ctx context.Context) {
 				reason = "base retarget"
 				advanced++
 			default:
-				reason = "interrupted render"
-				retried++
+				// Only the retry asks for this render, so a render of the PR
+				// already queued or running stands in for it.
+				if s.queue.enqueueIdle(pr) {
+					s.log.Debug("queued render", "pr", pr.Number, "reason", "interrupted render")
+					retried++
+				}
+				continue
 			}
 			s.log.Debug("queuing render", "pr", pr.Number, "reason", reason)
 			s.queue.enqueue(pr)

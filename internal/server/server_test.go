@@ -1140,6 +1140,7 @@ func TestServer_RefreshStaleReRendersOpenOnly(t *testing.T) {
 	// Initial render of the open PR.
 	s.refreshList(s.runCtx)
 	waitFor(t, s, 1)
+	waitIdle(t, s) // the store reads ready a moment before the queue lets go of the PR
 	// A merged PR that has already rendered, then frozen onto the shelf.
 	s.store.upsertPR(api.PR{Number: 2, Open: true}, false)
 	s.store.setResult(2, api.DiffResult{PRNumber: 2})
@@ -1776,6 +1777,7 @@ func TestRefreshList_RetriesInterruptedRender(t *testing.T) {
 		listFails     bool               // a list fails first
 		forcedBefore  bool               // a forced re-render finishes before the lists
 		forcedDuring  bool               // a forced re-render waits its turn while they run
+		retaken       bool               // the list took the retry before that forced re-render was queued
 		webhookBefore bool               // a webhook about the PR arrives before the lists
 		admittedAfter bool               // after the lists, a webhook says the filter admits the PR
 		left          int                // startup retries left after the lists
@@ -1794,6 +1796,7 @@ func TestRefreshList_RetriesInterruptedRender(t *testing.T) {
 		{name: "a webhook before the first list is the retry", mark: cutShort, listed: pr, webhookBefore: true, want: 1},
 		{name: "a forced re-render is the retry", mark: cutShort, listed: pr, forcedBefore: true, want: 1},
 		{name: "a forced re-render waiting its turn is the retry", mark: cutShort, listed: pr, forcedDuring: true, want: 1},
+		{name: "a list that took the retry as a forced re-render was queued", mark: cutShort, listed: pr, forcedDuring: true, retaken: true, want: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1862,6 +1865,13 @@ func TestRefreshList_RetriesInterruptedRender(t *testing.T) {
 			s.queue.gate.RLock()
 			if tc.forcedDuring {
 				forced()
+				if tc.retaken {
+					// As if a list had taken the retry just before the forced
+					// re-render was queued, and schedules it only now.
+					s.store.rendersMu.Lock()
+					s.store.startupRetries[1] = pr.HeadSHA
+					s.store.rendersMu.Unlock()
+				}
 			}
 			s.refreshList(s.runCtx)
 			s.refreshList(s.runCtx)
