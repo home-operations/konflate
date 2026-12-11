@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.3](https://github.com/home-operations/konflate/compare/0.7.2...0.7.3) (2026-12-11)
+
+
+### Miscellaneous Chores
+
+* **github-action:** update action jdx/mise-action (v5.5.0 → v5.6.0) ([#769](https://github.com/home-operations/konflate/issues/769)) ([ac37159](https://github.com/home-operations/konflate/commit/ac37159cde2b38a680ca14d825607d3608d05c0c))
+* **mise:** update mise tools ([#770](https://github.com/home-operations/konflate/issues/770)) ([9356562](https://github.com/home-operations/konflate/commit/9356562fa1b9343590411f926fc33972044ee7c1))
+
 ## [0.7.2](https://github.com/home-operations/konflate/compare/0.7.1...0.7.2) (2026-12-10)
 
 
