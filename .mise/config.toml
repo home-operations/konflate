@@ -18,7 +18,7 @@ cosign = "3.1.6"
 helm-docs = "1.15.1"
 lefthook = "2.3.2"
 node = "26.15.0"
-"github:oxc-project/oxc" = { version = "0.81.0", version_prefix = "oxfmt_v", matching_regex = "^oxfmt-", rename_exe = "oxfmt" }
+"github:oxc-project/oxc" = { version = "0.82.0", version_prefix = "oxfmt_v", matching_regex = "^oxfmt-", rename_exe = "oxfmt" }
 pnpm = "12.28.0"
 yq = "4.54.3"
 zizmor = "1.33.1"
