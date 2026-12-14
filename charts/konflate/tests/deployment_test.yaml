@@ -463,6 +463,33 @@ tests:
             configMap:
               name: RELEASE-NAME-konflate-pr-comment-template
 
+  - it: mounts the supply ConfigMap and points KONFLATE_SUPPLY at it when supply is set
+    set:
+      config.supply: |
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: shared-config
+          namespace: flux-system
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: KONFLATE_SUPPLY
+            value: /etc/konflate-supply
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: supply
+            mountPath: /etc/konflate-supply
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: supply
+            configMap:
+              name: RELEASE-NAME-konflate-supply
+
   - it: wires the chart Secret via envFrom when only a write credential is set
     set:
       secret.writeToken: my-write-token

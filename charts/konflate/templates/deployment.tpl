@@ -131,6 +131,11 @@ spec:
             - name: KONFLATE_HELM_API_VERSIONS
               value: {{ tpl . $ | quote }}
             {{- end }}
+            {{- if .Values.config.supply }}
+            # Render-only objects — mounted from the chart-managed ConfigMap below.
+            - name: KONFLATE_SUPPLY
+              value: /etc/konflate-supply
+            {{- end }}
             {{- /* toString, not `with`: an explicit 0 (disable the sweep) must
                    still emit — `with` would treat int 0 as empty and drop it,
                    silently reviving the default. Empty string = use the default.
@@ -260,6 +265,11 @@ spec:
               mountPath: /etc/konflate
               readOnly: true
             {{- end }}
+            {{- if .Values.config.supply }}
+            - name: supply
+              mountPath: /etc/konflate-supply
+              readOnly: true
+            {{- end }}
             {{- if or .Values.tls.extraCaCertsConfigMap .Values.tls.extraCaCertsSecret }}
             - name: extra-ca-certs
               mountPath: /etc/ssl/konflate
@@ -282,6 +292,11 @@ spec:
         - name: pr-comment-template
           configMap:
             name: {{ include "konflate.fullname" . }}-pr-comment-template
+        {{- end }}
+        {{- if .Values.config.supply }}
+        - name: supply
+          configMap:
+            name: {{ include "konflate.fullname" . }}-supply
         {{- end }}
         {{- if or .Values.tls.extraCaCertsConfigMap .Values.tls.extraCaCertsSecret }}
         - name: extra-ca-certs

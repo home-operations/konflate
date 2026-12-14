@@ -37,7 +37,14 @@ func TestRenderCfg_HelmCapabilities(t *testing.T) {
 	t.Parallel()
 
 	cfg := &config.Config{Repo: "github://owner/repo"}
-	opts := New(cfg, nil).(*flateEngine).renderCfg().HelmOptions
+	helmOptions := func() orchestrator.HelmOptions {
+		e, err := New(t.Context(), cfg, nil)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return e.(*flateEngine).renderCfg().HelmOptions
+	}
+	opts := helmOptions()
 	if opts.KubeVersion != "" {
 		t.Errorf("unset KubeVersion = %q, want empty", opts.KubeVersion)
 	}
@@ -47,7 +54,7 @@ func TestRenderCfg_HelmCapabilities(t *testing.T) {
 
 	cfg.KubeVersion = "v1.33.4"
 	cfg.HelmAPIVersions = "resource.k8s.io/v1/DeviceClass"
-	opts = New(cfg, nil).(*flateEngine).renderCfg().HelmOptions
+	opts = helmOptions()
 	if opts.KubeVersion != "v1.33.4" {
 		t.Errorf("KubeVersion = %q, want v1.33.4", opts.KubeVersion)
 	}

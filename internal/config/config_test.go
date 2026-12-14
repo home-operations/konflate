@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -638,4 +639,26 @@ func TestLoad_StatusCheckName(t *testing.T) {
 			t.Errorf("StatusCheckName = %q, want %q", cfg.StatusCheckName, "ci/konflate")
 		}
 	})
+}
+
+// KONFLATE_SUPPLY splits like PATH, matching flate's FLATE_SUPPLY.
+func TestLoad_Supply(t *testing.T) {
+	t.Setenv("KONFLATE_REPO", "github://owner/repo")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if len(cfg.Supply) != 0 {
+		t.Errorf("Supply = %q, want empty when unset", cfg.Supply)
+	}
+
+	t.Setenv("KONFLATE_SUPPLY", "/etc/konflate/supply:/extra/shared.yaml")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() with supply: %v", err)
+	}
+	if want := []string{"/etc/konflate/supply", "/extra/shared.yaml"}; !slices.Equal(cfg.Supply, want) {
+		t.Errorf("Supply = %q, want %q", cfg.Supply, want)
+	}
 }

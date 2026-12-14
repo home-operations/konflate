@@ -76,12 +76,6 @@ func run() error {
 		return fmt.Errorf("git credential: %w", err)
 	}
 
-	srv, err := server.New(cfg, prov, engine.New(cfg, gitToken), web.FS(), logger)
-	if err != nil {
-		return err
-	}
-	srv.Version = version // surfaced at /api/meta for the UI footer
-
 	// Graceful shutdown on the usual termination signals. SIGQUIT is deliberately
 	// left to Go's default (goroutine dump + crash) so a wedged drain stays
 	// diagnosable, and SIGHUP is not captured. stop() runs as soon as the first
@@ -94,6 +88,16 @@ func run() error {
 		<-ctx.Done()
 		stop() // re-arm default termination for a second signal
 	}()
+
+	eng, err := engine.New(ctx, cfg, gitToken)
+	if err != nil {
+		return err
+	}
+	srv, err := server.New(cfg, prov, eng, web.FS(), logger)
+	if err != nil {
+		return err
+	}
+	srv.Version = version // surfaced at /api/meta for the UI footer
 
 	// Removes the cache layouts earlier flate versions left on the cache
 	// volume. In the background: the trees can be large.
