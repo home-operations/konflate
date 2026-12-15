@@ -130,6 +130,7 @@ All configuration is via environment variables.
 | `KONFLATE_CLUSTER_PATH`             | _(repo root)_ | Directory flate renders from (the GitRepository root that Flux `spec.path` resolves against). Empty = repo root — correct for the standard `./kubernetes/...` layout.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `KONFLATE_KUBE_VERSION`             | _(none)_      | Kubernetes version charts see as `.Capabilities.KubeVersion`. Empty = the version bundled with the helm SDK konflate was built against, which may be newer than your cluster, so a chart gated on the cluster version renders differently here than in-cluster. Set it to the target cluster's version (e.g. `1.33.4`). With the Helm chart, `config.kubeVersion` accepts `"{{ .Capabilities.KubeVersion.Version }}"` to track the cluster the release installs into.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `KONFLATE_HELM_API_VERSIONS`        | _(none)_      | Extra API versions charts see in `.Capabilities.APIVersions`, comma-separated (e.g. `resource.k8s.io/v1/DeviceClass`). Appended to helm's built-in set, so list only what the target cluster serves beyond the core APIs: a chart gated on a CRD or feature-gated API (`.Capabilities.APIVersions.Has`) otherwise fails or renders differently than in-cluster, since konflate templates offline with no API server to discover them from. With the Helm chart, `config.helmApiVersions` accepts `"{{ join \",\" .Capabilities.APIVersions }}"` to track the cluster the release installs into (only correct when it is also the deploy target).                                                                                                                                                                                                                                                                                                                                                                                    |
+| `KONFLATE_SUPPLY`                   | _(none)_      | Kubernetes objects a render may reference but the repo doesn't define, as `:`-separated YAML files or directories of them. Used for konflate's renders only, never applied by Flux. With the Helm chart, put the manifests in `config.supply`. See [Resources defined elsewhere](#resources-defined-elsewhere).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `KONFLATE_PR_FILTER_EXPR`           | `true`        | [CEL](https://cel.dev) expression deciding which PRs konflate **renders** (and shows by default). PRs it excludes are still listed — greyed, under a "hidden" pill — but never rendered. Evaluates against a `pr` variable (fields: `number`, `title`, `author`, `draft`, `open`, `merged`, `state`, `fork`, `headRef`, `headSha`, `baseRef`, `url`, `createdAt`, and `labels` as `[{name, color}]`) and must return a boolean; compiled and type-checked at startup. **Empty defaults to `true`** — every open PR. Forks are gated separately by `KONFLATE_RENDER_FORK_PRS`, so editing this can't accidentally enable them — see [Filtering & forks](#filtering--forks). Example: `pr.labels.exists(l, l.name == "cluster/production") && !pr.draft`.                                                                                                                                                                                                                                                                             |
 | `KONFLATE_RENDER_FORK_PRS`          | `false`       | Render fork PRs. ⚠️ A fork runs untrusted external code through flate (SSRF / resource-exhaustion surface). Off by default — forks are listed but **hidden** (never rendered) until this is `true` **and** the filter admits them. Kept separate from the filter so editing the expression can't silently enable forks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `KONFLATE_RESTRICT_EGRESS`          | _(auto)_      | flate's SSRF egress guard for source fetches — blocks dials to private / loopback / link-local / cloud-metadata addresses and rejects non-`https`/`ssh` git schemes. **Unset follows `KONFLATE_RENDER_FORK_PRS`** (on while rendering untrusted forks, off otherwise). Set `true` to guard every render, or `false` to permit private-network sources — an internal Gitea / OCI registry — even in fork mode. ⚠️ Process-wide: enabling it blocks **all** renders from reaching private addresses, not just forks'.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -253,6 +254,79 @@ or a distinct `subPath` of one, keeps them isolated.
 First-class multi-cluster support — one instance spanning a folder- or
 branch-per-cluster monorepo — is tracked in
 [#54](https://github.com/home-operations/konflate/issues/54).
+
+### Resources defined elsewhere
+
+A cluster often depends on objects its repository doesn't hold: a `ConfigMap` or
+`Secret` another repo (or a bootstrap step) creates and Kustomizations substitute
+from, a `HelmRepository` a platform repo owns. In the cluster they exist; in
+konflate's offline render they don't, so everything that depends on them fails:
+
+```text
+HelmRelease cache-exporter: chart source HelmRepository/kube-system/prometheus not ready: dependency not found
+Kustomization flux-system/customer-a: dependencies failed: ConfigMap/flux-system/shared-config: dependency not found
+```
+
+`KONFLATE_SUPPLY` hands those objects to the render — flate's `--supply`. Point
+it at one or more YAML files, or directories whose `*.yaml` / `*.yml` files are
+read (not recursively), separated by `:`:
+
+```yaml
+# /etc/konflate-supply/supply.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shared-config
+  namespace: flux-system
+data:
+  cluster_domain: example.com
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: prometheus
+  namespace: kube-system
+spec:
+  url: https://prometheus-community.github.io/helm-charts
+```
+
+```bash
+KONFLATE_SUPPLY=/etc/konflate-supply
+```
+
+Supplied objects are **reference-only**: references resolve against them, but
+they are never part of the rendered output or the diff, and nothing is ever
+applied to a cluster — Flux doesn't see them. Things to know:
+
+- Give every namespaced object its `metadata.namespace`; a reference is matched
+  on kind, namespace and name.
+- A supplied object takes precedence over one with the same identity in the repo.
+- Values a render reads from a supplied object (a substituted variable, Helm
+  `valuesFrom`) can appear in the diff. Supply placeholders, not real
+  credentials. A supplied `Secret` also stands in for a SOPS-encrypted one
+  konflate can't decrypt.
+- The files are read and validated once at startup: an unreadable or invalid
+  file stops konflate from starting, and a change needs a restart.
+
+With the Helm chart, put the manifests in `config.supply` (a multi-line string)
+— the chart mounts them as a ConfigMap and wires `KONFLATE_SUPPLY` to it:
+
+```yaml
+config:
+  supply: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: shared-config
+      namespace: flux-system
+    data:
+      cluster_domain: example.com
+```
+
+To supply from a ConfigMap or Secret that already exists in konflate's
+namespace, leave `config.supply` empty, mount it with `volumes` /
+`volumeMounts`, and set `KONFLATE_SUPPLY` to the mount path via
+`config.extraEnv`.
 
 ## The forge URI
 

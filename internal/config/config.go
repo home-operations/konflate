@@ -310,6 +310,19 @@ type Config struct {
 	// Empty (the default) leaves helm's built-in set alone.
 	HelmAPIVersions string `env:"KONFLATE_HELM_API_VERSIONS"`
 
+	// Supply lists YAML files, or directories of them, holding Kubernetes
+	// objects a render may reference but the repository doesn't define: a
+	// ConfigMap or Secret a Kustomization substitutes from, a HelmRepository or
+	// other source a HelmRelease pulls its chart from, anything another repo
+	// or the live cluster owns. Separated like PATH (":"), matching flate's
+	// own FLATE_SUPPLY. flate resolves references against these objects
+	// without emitting them, so they exist for konflate's renders only and
+	// never reach Flux; a supplied object takes precedence over one of the same
+	// identity in the repo. Values a render reads from them can appear in the
+	// diff, so supply dummies rather than real credentials. Read once at
+	// startup; empty (the default) supplies nothing.
+	Supply []string `env:"KONFLATE_SUPPLY" envSeparator:":"`
+
 	// SourceRetryAttempts is the total tries flate makes per source fetch
 	// (Git/OCI/Bucket) before giving up, retrying only transient network
 	// failures with bounded backoff. <=1 disables retry. Hardens renders

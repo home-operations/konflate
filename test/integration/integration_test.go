@@ -56,7 +56,11 @@ func TestRenderRealPR(t *testing.T) {
 		t.Fatalf("git credential: %v", err)
 	}
 
-	res, err := engine.New(cfg, gitToken).Diff(ctx, pr)
+	eng, err := engine.New(ctx, cfg, gitToken)
+	if err != nil {
+		t.Fatalf("engine: %v", err)
+	}
+	res, err := eng.Diff(ctx, pr)
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}

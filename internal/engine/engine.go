@@ -74,6 +74,10 @@ type flateEngine struct {
 	// restrictEgress turns on flate's SSRF egress guard for source fetches (see
 	// config.EgressRestricted): on by default while rendering untrusted fork PRs.
 	restrictEgress bool
+	// supply is the operator's reference-only objects, handed to every render
+	// (see config.Supply). flate copies each document before using it, so
+	// concurrent renders share the slice.
+	supply []orchestrator.SuppliedDocument
 
 	// trimFailed records that the last attempt to discard flate's store
 	// failed, so a failure that repeats on every render (a store that is a
@@ -84,8 +88,16 @@ type flateEngine struct {
 // New builds the production Engine from config. gitToken authenticates the
 // renderer's clone/fetch with the same forge identity as the API client (a PAT or
 // a GitHub App installation token; see provider.GitTokenSource) — nil clones
-// anonymously, for public repositories only.
-func New(cfg *config.Config, gitToken gitclone.TokenFunc) Engine {
+// anonymously, for public repositories only. It reads the supply files (see
+// config.Supply) once, so an unreadable or invalid one is a startup error.
+func New(ctx context.Context, cfg *config.Config, gitToken gitclone.TokenFunc) (Engine, error) {
+	supply, err := loadSupply(ctx, cfg.Supply)
+	if err != nil {
+		return nil, err
+	}
+	if len(supply) > 0 {
+		slog.Info("loaded supplied objects", "count", len(supply), "paths", cfg.Supply)
+	}
 	conc := cfg.RenderConcurrency
 	if conc <= 0 {
 		conc = runtime.NumCPU() * 4 // flate's default for I/O-bound reconcile work
@@ -113,7 +125,8 @@ func New(cfg *config.Config, gitToken gitclone.TokenFunc) Engine {
 		kubeVersion:      cfg.KubeVersion,
 		helmAPIVersions:  cfg.HelmAPIVersions,
 		restrictEgress:   cfg.EgressRestricted(),
-	}
+		supply:           supply,
+	}, nil
 }
 
 // Diff clones the PR, renders both sides with flate, and builds the diff. The
@@ -395,6 +408,10 @@ func collectSide(runs []orchestrator.Rendered, which manifest.TreeSide) side {
 // and config.HelmAPIVersions); the skip-* knobs stay off, since a reviewer
 // needs every rendered resource.
 //
+// Supply carries the operator's reference-only objects (see config.Supply):
+// flate resolves references against them but never emits them, and both sides
+// get the same set, so they never appear in a diff themselves.
+//
 // CacheDir roots flate's content-addressed source cache (fetched charts,
 // OCI layers, git sources, persisted renders) on the operator-mounted volume
 // so it survives restarts. flate opens the cache per RenderTrees call and
@@ -407,6 +424,7 @@ func (e *flateEngine) renderCfg() orchestrator.Config {
 	return orchestrator.Config{
 		CacheDir:          e.cacheDir,
 		AllowMissingKinds: []string{manifest.KindSecret},
+		Supply:            e.supply,
 		GitDepth:          1,
 		HelmOptions:       orchestrator.HelmOptions{KubeVersion: e.kubeVersion, APIVersions: e.helmAPIVersions},
 		Concurrency:       e.concurrency,
