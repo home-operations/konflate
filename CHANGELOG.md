@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.4](https://github.com/home-operations/konflate/compare/0.7.3...0.7.4) (2026-12-19)
+
+
+### Miscellaneous Chores
+
+* **github-action:** update action googleapis/release-please-action (v5.0.2 → v5.0.3) ([#798](https://github.com/home-operations/konflate/issues/798)) ([9516a78](https://github.com/home-operations/konflate/commit/9516a786f15878a34c9afffa19c0df7d06654b3b))
+* **github-action:** update action jdx/mise-action (v5.6.1 → v5.6.2) ([#806](https://github.com/home-operations/konflate/issues/806)) ([8236418](https://github.com/home-operations/konflate/commit/82364185c3b1e44355f7756f2c845e2c94bce076))
+* **go:** update module github.com/coder/websocket (v1.8.16 → v1.8.17) ([#802](https://github.com/home-operations/konflate/issues/802)) ([3741bce](https://github.com/home-operations/konflate/commit/3741bcee2e450de1a85f9d2370cb415e100f1dc6))
+* **go:** update module gitlab.com/gitlab-org/api/client-go/v3 (v3.69.0 → v3.70.0) ([#804](https://github.com/home-operations/konflate/issues/804)) ([54d5cb7](https://github.com/home-operations/konflate/commit/54d5cb745b08d350ec6451d2f4830133db37c5c2))
+* **mise:** update tool aqua:dadav/helm-schema (0.24.0 → 0.25.0) ([#805](https://github.com/home-operations/konflate/issues/805)) ([98fe3f5](https://github.com/home-operations/konflate/commit/98fe3f5d3e8c1bdbdc9dbefa404c75cb6bc1c305))
+* **mise:** update tool github:oxc-project/oxc (0.82.0 → 0.83.0) ([#800](https://github.com/home-operations/konflate/issues/800)) ([d8c3e8e](https://github.com/home-operations/konflate/commit/d8c3e8ea7dcc0453af3ec45866c56289b3b647eb))
+* **mise:** update tool lefthook (2.3.2 → 2.3.3) ([#799](https://github.com/home-operations/konflate/issues/799)) ([37d886c](https://github.com/home-operations/konflate/commit/37d886c62b364f6c3b738a35f296cd78963543b9))
+* **npm:** update dependency @playwright/test (1.66.0 → 1.66.1) ([#803](https://github.com/home-operations/konflate/issues/803)) ([4d9d137](https://github.com/home-operations/konflate/commit/4d9d137bba351cddc28ef41fcf696ff5e80eb706))
+
 ## [0.7.3](https://github.com/home-operations/konflate/compare/0.7.2...0.7.3) (2026-12-17)
 
 
