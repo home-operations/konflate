@@ -25,7 +25,7 @@ require (
 	gitlab.com/gitlab-org/api/client-go/v3 v3.72.0
 	golang.org/x/sync v0.25.0
 	helm.sh/helm/v4 v4.3.3
-	k8s.io/apimachinery v0.37.4
+	k8s.io/apimachinery v0.38.0
 	sigs.k8s.io/yaml v1.6.0
 )
 
@@ -59,7 +59,6 @@ require (
 	github.com/docker/docker-credential-helpers v0.9.5 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/dylibso/observe-sdk/go v0.0.0-20240828172851-9145d8ad07e1 // indirect
-	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
 	github.com/emirpasic/gods v1.18.1 // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/exponent-io/jsonpath v0.0.0-20210407135951-1de76d718b3f // indirect
@@ -76,7 +75,7 @@ require (
 	github.com/fluxcd/pkg/sourceignore v0.24.0 // indirect
 	github.com/fluxcd/source-controller/api v1.10.3 // indirect
 	github.com/fluxcd/source-watcher/api/v2 v2.3.2 // indirect
-	github.com/fxamacker/cbor/v2 v2.9.3 // indirect
+	github.com/fxamacker/cbor/v2 v2.9.4 // indirect
 	github.com/go-errors/errors v1.5.1 // indirect
 	github.com/go-git/gcfg v1.5.1-0.20230307220236-3a3c6141e376 // indirect
 	github.com/go-git/gcfg/v2 v2.0.3 // indirect
@@ -201,7 +200,7 @@ require (
 	k8s.io/client-go v0.37.3 // indirect
 	k8s.io/component-base v0.37.3 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
-	k8s.io/kube-openapi v0.0.0-20260821135717-be32def86098 // indirect
+	k8s.io/kube-openapi v0.0.0-20261014044854-ca3452a79603 // indirect
 	k8s.io/kubectl v0.37.3 // indirect
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3 // indirect
 	oras.land/oras-go/v2 v2.7.1 // indirect
@@ -211,4 +210,5 @@ require (
 	sigs.k8s.io/kustomize/kyaml v0.21.2 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
+	sigs.k8s.io/structured-merge-diff/v7 v7.0.1 // indirect
 )
