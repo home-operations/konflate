@@ -7,7 +7,7 @@ require (
 	codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4 v4.0.0
 	github.com/KimMachineGun/automemlimit v1.0.2
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/alecthomas/chroma/v2 v2.27.0
+	github.com/alecthomas/chroma/v3 v3.1.1
 	github.com/caarlos0/env/v11 v11.4.2
 	github.com/coder/websocket v1.8.17
 	github.com/distribution/reference v0.6.0
