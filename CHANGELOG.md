@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.7.4](https://github.com/home-operations/konflate/compare/0.7.3...0.7.4) (2026-12-25)
+
+
+### Miscellaneous Chores
+
+* **github-action:** update action docker/github-builder (v1.21.0 → v1.22.0) ([#807](https://github.com/home-operations/konflate/issues/807)) ([5665a02](https://github.com/home-operations/konflate/commit/5665a027864337b084a93de115a34fc77dd23e22))
+* **github-action:** update action googleapis/release-please-action (v5.0.2 → v5.0.3) ([#798](https://github.com/home-operations/konflate/issues/798)) ([9516a78](https://github.com/home-operations/konflate/commit/9516a786f15878a34c9afffa19c0df7d06654b3b))
+* **github-action:** update action jdx/mise-action (v5.6.1 → v5.6.2) ([#806](https://github.com/home-operations/konflate/issues/806)) ([8236418](https://github.com/home-operations/konflate/commit/82364185c3b1e44355f7756f2c845e2c94bce076))
+* **github-action:** update github-actions ([#815](https://github.com/home-operations/konflate/issues/815)) ([ea37ceb](https://github.com/home-operations/konflate/commit/ea37ceb8b265665771d7b3269698b1e8c19e246a))
+* **go:** update module github.com/coder/websocket (v1.8.16 → v1.8.17) ([#802](https://github.com/home-operations/konflate/issues/802)) ([3741bce](https://github.com/home-operations/konflate/commit/3741bcee2e450de1a85f9d2370cb415e100f1dc6))
+* **go:** update module github.com/home-operations/flate (v0.8.2 → v0.8.3) ([#824](https://github.com/home-operations/konflate/issues/824)) ([df2609e](https://github.com/home-operations/konflate/commit/df2609ea4f03afbe3a30c21d3066916d5881370e))
+* **go:** update module gitlab.com/gitlab-org/api/client-go/v3 (v3.69.0 → v3.70.0) ([#804](https://github.com/home-operations/konflate/issues/804)) ([54d5cb7](https://github.com/home-operations/konflate/commit/54d5cb745b08d350ec6451d2f4830133db37c5c2))
+* **go:** update module gitlab.com/gitlab-org/api/client-go/v3 (v3.70.0 → v3.70.1) ([#817](https://github.com/home-operations/konflate/issues/817)) ([1728b64](https://github.com/home-operations/konflate/commit/1728b64bc89f2069562cf5373f8bab14f964baf1))
+* **go:** update module gitlab.com/gitlab-org/api/client-go/v3 (v3.70.1 → v3.71.0) ([#819](https://github.com/home-operations/konflate/issues/819)) ([dd17a58](https://github.com/home-operations/konflate/commit/dd17a58595abefbbf6a3bfc993fd1aa6c5796705))
+* **go:** update module gitlab.com/gitlab-org/api/client-go/v3 (v3.71.0 → v3.72.0) ([#823](https://github.com/home-operations/konflate/issues/823)) ([c4ec534](https://github.com/home-operations/konflate/commit/c4ec534108626b7ea432ee941fd19c380eac450b))
+* **mise:** update tool aqua:dadav/helm-schema (0.24.0 → 0.25.0) ([#805](https://github.com/home-operations/konflate/issues/805)) ([98fe3f5](https://github.com/home-operations/konflate/commit/98fe3f5d3e8c1bdbdc9dbefa404c75cb6bc1c305))
+* **mise:** update tool cosign (3.1.6 → 3.1.7) ([#814](https://github.com/home-operations/konflate/issues/814)) ([c539611](https://github.com/home-operations/konflate/commit/c5396118bed8c6647fb88d83e653854fe87770de))
+* **mise:** update tool github:oxc-project/oxc (0.82.0 → 0.83.0) ([#800](https://github.com/home-operations/konflate/issues/800)) ([d8c3e8e](https://github.com/home-operations/konflate/commit/d8c3e8ea7dcc0453af3ec45866c56289b3b647eb))
+* **mise:** update tool github:oxc-project/oxc (0.83.0 → 0.84.0) ([#825](https://github.com/home-operations/konflate/issues/825)) ([3afd312](https://github.com/home-operations/konflate/commit/3afd312c69f1ac2abe71ac2215cbd9e4c434bf06))
+* **mise:** update tool helm-docs (1.15.1 → 1.16.0) ([#808](https://github.com/home-operations/konflate/issues/808)) ([d8f8c90](https://github.com/home-operations/konflate/commit/d8f8c9069e9e33581280f0781d99c6758669343f))
+* **mise:** update tool helm-docs (1.16.0 → 1.16.1) ([#811](https://github.com/home-operations/konflate/issues/811)) ([2b991e2](https://github.com/home-operations/konflate/commit/2b991e24819b8f1208219c06d77bff876d0b4960))
+* **mise:** update tool lefthook (2.3.2 → 2.3.3) ([#799](https://github.com/home-operations/konflate/issues/799)) ([37d886c](https://github.com/home-operations/konflate/commit/37d886c62b364f6c3b738a35f296cd78963543b9))
+* **mise:** update tool node (26.15.0 → v26.15.1) ([#809](https://github.com/home-operations/konflate/issues/809)) ([b73a4f7](https://github.com/home-operations/konflate/commit/b73a4f7e0c48d232a5eddd3595b1496a21330db5))
+* **mise:** update tool pnpm (12.29.0 → 12.30.0) ([#810](https://github.com/home-operations/konflate/issues/810)) ([f1653de](https://github.com/home-operations/konflate/commit/f1653de266aba8008eb903a36912c9e22a2518da))
+* **mise:** update tool pnpm (12.30.0 → 12.30.1) ([#812](https://github.com/home-operations/konflate/issues/812)) ([8d8b9a8](https://github.com/home-operations/konflate/commit/8d8b9a89131af21d371bf137498e20f1b65ae222))
+* **npm:** update dependency @playwright/test (1.66.0 → 1.66.1) ([#803](https://github.com/home-operations/konflate/issues/803)) ([4d9d137](https://github.com/home-operations/konflate/commit/4d9d137bba351cddc28ef41fcf696ff5e80eb706))
+* **npm:** update dependency @sveltejs/vite-plugin-svelte (7.3.3 → 7.4.0) ([#820](https://github.com/home-operations/konflate/issues/820)) ([b53e6d1](https://github.com/home-operations/konflate/commit/b53e6d110402eafc77191208b3f7b9e5948d5159))
+* **npm:** update dependency svelte (5.61.1 → 5.62.0) ([#813](https://github.com/home-operations/konflate/issues/813)) ([da44f58](https://github.com/home-operations/konflate/commit/da44f58ca94d4d9a1afcd6822d2c372cd6fafbdc))
+* **npm:** update dependency svelte (5.62.0 → 5.63.0) ([#816](https://github.com/home-operations/konflate/issues/816)) ([5bb8c94](https://github.com/home-operations/konflate/commit/5bb8c9454550c1b3ce7e0637ae9e82f5d284340a))
+* **npm:** update dependency svelte-check (4.8.1 → 4.8.2) ([#821](https://github.com/home-operations/konflate/issues/821)) ([acb17db](https://github.com/home-operations/konflate/commit/acb17db2665939998b327208fd56f2befef99844))
+* **npm:** update dependency vite (8.4.4 → 8.4.5) ([#818](https://github.com/home-operations/konflate/issues/818)) ([f9f2633](https://github.com/home-operations/konflate/commit/f9f2633f6ef43d29546ba41b4898dddd9b9ce71d))
+* **npm:** update dependency vite (8.4.5 → 8.4.6) ([#826](https://github.com/home-operations/konflate/issues/826)) ([c3ac7f9](https://github.com/home-operations/konflate/commit/c3ac7f9256aa0be1c5fdb6de37b7e255306edd8a))
+
 ## [0.7.3](https://github.com/home-operations/konflate/compare/0.7.2...0.7.3) (2026-12-17)
 
 
