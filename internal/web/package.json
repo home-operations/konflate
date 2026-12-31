@@ -12,8 +12,8 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "^6.0.1",
-    "@fontsource-variable/geist-mono": "^6.0.1"
+    "@fontsource-variable/geist": "^6.0.2",
+    "@fontsource-variable/geist-mono": "^6.0.2"
   },
   "devDependencies": {
     "@mdi/js": "^7.4.47",
